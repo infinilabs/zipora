@@ -66,17 +66,20 @@ static DEFAULT_CACHE_METRICS: LazyLock<CacheMetrics> = LazyLock::new(CacheMetric
 /// ).unwrap();
 /// small_map.insert(1, "one").unwrap();
 /// ```
+#[repr(C)]
 pub struct ZiporaHashMap<K, V, S = RandomState>
 where
     K: Hash + Eq + Clone,
     V: Clone,
     S: BuildHasher,
 {
-    /// Hash builder
-    pub(super) hash_builder: S,
-    /// Live element counter for O(1) len()
+    /// Live element counter for O(1) len() (Cache Line 0: bytes `0..8`; also places
+    /// `hash_builder` at offset `8` so `RandomState`'s `[u64; 2]` pair sits at `0x18`,
+    /// avoiding 16-byte SLP `vpxor` fusion across 8-byte caller stack stores on Zen 3)
     pub(super) len: usize,
-    /// Slots claimed in the Standard table, counting tombstones.
+    /// Hash builder (Cache Line 0: bytes `8..40` for `ahash::RandomState`)
+    pub(super) hash_builder: S,
+    /// Slots claimed in the Standard table, counting tombstones (Cache Line 0: bytes `40..48`).
     ///
     /// In the Standard table it is only ever incremented on a fresh-key
     /// insert and reset to `len` by a rehash, so it is an upper bound on the
@@ -91,7 +94,7 @@ where
     /// their slot outright, do not subtract); the migration, like a rehash,
     /// resets it to the number of entries it moves into the fallback table.
     pub(super) occupied: usize,
-    /// Performance statistics
+    /// Performance statistics (`insertions` sits in Cache Line 0: bytes `48..56`)
     pub(super) stats: HashMapStats,
     /// Internal storage implementation
     pub(super) storage: HashMapStorage<K, V>,
@@ -102,6 +105,7 @@ where
 }
 
 /// Performance statistics
+#[repr(C)]
 #[derive(Debug, Default, Clone)]
 pub struct HashMapStats {
     pub insertions: u64,
@@ -280,30 +284,42 @@ where
     #[inline(always)]
     pub fn insert(&mut self, key: K, value: V) -> Result<Option<V>> {
         self.stats.insertions += 1;
-
-        let hash = self.hash_key(&key);
+        let hash = self.hash_builder.hash_one(&key);
 
         // Fast path: Standard storage below its load-factor limit (`load_limit`
-        // is `0` for a zero-capacity table, so `self.occupied < table.load_limit`
-        // also routes initial growth through the cold path).
+        // is `0` for a zero-capacity table, and `<= capacity - 1` otherwise, so
+        // `self.occupied < table.load_limit` guarantees `capacity >= 16` and at
+        // least one `CTRL_EMPTY` slot in `table`).
         if let HashMapStorage::Standard(table) = &mut self.storage
             && self.occupied < table.load_limit
         {
-            match Self::insert_standard(&self.hash_builder, table, key, value, hash) {
-                Ok(res) => {
-                    if res.is_none() {
-                        self.len += 1;
-                        self.occupied += 1;
+            let h2 = h2_tag(hash);
+            match Self::probe_fast_insert_slot(table, &key, hash, h2) {
+                crate::hash_map::probe::FastProbeSlot::Empty(idx) => {
+                    table.set_ctrl(idx, h2);
+                    // SAFETY: `idx < table.capacity()` and `ctrl[idx]` was `CTRL_EMPTY` (uninitialized).
+                    unsafe {
+                        let slot_ptr = (*table.slots.as_mut_ptr().add(idx)).as_mut_ptr();
+                        std::ptr::write(&raw mut (*slot_ptr).0, key);
+                        std::ptr::write(&raw mut (*slot_ptr).1, value);
                     }
-                    return Ok(res);
+                    self.len += 1;
+                    self.occupied += 1;
+                    return Ok(None);
                 }
-                Err((retry_key, retry_val)) => {
-                    return self.grow_and_insert(retry_key, retry_val, hash);
+                crate::hash_map::probe::FastProbeSlot::Found(idx) => {
+                    // SAFETY: `idx < table.capacity()` and `ctrl[idx] == h2` (initialized).
+                    let (_, existing_v) =
+                        unsafe { (*table.slots.as_mut_ptr().add(idx)).assume_init_mut() };
+                    let old_v = std::mem::replace(existing_v, value);
+                    drop(key);
+                    return Ok(Some(old_v));
                 }
+                crate::hash_map::probe::FastProbeSlot::Tombstone => {}
             }
         }
 
-        self.grow_and_insert(key, value, hash)
+        self.insert_slow(key, value, hash)
     }
 
     /// Get a value by key

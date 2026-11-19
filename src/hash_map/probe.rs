@@ -42,6 +42,42 @@ fn group_match_empty(ctrl_ptr: *const u8, pos: usize) -> u16 {
     group_match_byte(ctrl_ptr, pos, CTRL_EMPTY)
 }
 
+/// Return `(h2_match_mask, empty_or_deleted_mask)` from a single 16-byte load of `ctrl[pos..pos + 16]`.
+#[inline(always)]
+fn group_match_byte_and_avail(ctrl_ptr: *const u8, pos: usize, byte: u8) -> (u16, u16) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        use std::arch::x86_64::{
+            __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+        };
+        // SAFETY: `pos < capacity` and `ctrl` allocates `capacity + 16` initialized bytes.
+        unsafe {
+            let group = _mm_loadu_si128(ctrl_ptr.add(pos) as *const __m128i);
+            let cmp = _mm_cmpeq_epi8(group, _mm_set1_epi8(byte as i8));
+            (
+                _mm_movemask_epi8(cmp) as u16,
+                _mm_movemask_epi8(group) as u16,
+            )
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    {
+        let mut match_mask = 0u16;
+        let mut avail_mask = 0u16;
+        for lane in 0..GROUP_WIDTH {
+            // SAFETY: `pos + lane < capacity + 16 == ctrl.len()`.
+            let c = unsafe { *ctrl_ptr.add(pos + lane) };
+            if c == byte {
+                match_mask |= 1u16 << lane;
+            }
+            if (c & 0x80) != 0 {
+                avail_mask |= 1u16 << lane;
+            }
+        }
+        (match_mask, avail_mask)
+    }
+}
+
 /// Return a 16-bit mask of lanes in `ctrl[pos..pos + 16]` that are `CTRL_EMPTY` or `CTRL_DELETED` (MSB == 1).
 #[inline(always)]
 fn group_match_empty_or_deleted(ctrl_ptr: *const u8, pos: usize) -> u16 {
@@ -68,18 +104,22 @@ fn group_match_empty_or_deleted(ctrl_ptr: *const u8, pos: usize) -> u16 {
     }
 }
 
+/// Outcome of a fast-path probe on a `StandardTable` below its `load_limit`.
+pub(super) enum FastProbeSlot {
+    /// Key is absent and no tombstone preceded the first `CTRL_EMPTY` slot at `idx`.
+    Empty(usize),
+    /// Key already exists at initialized slot `idx`.
+    Found(usize),
+    /// A `CTRL_DELETED` tombstone was encountered before any `CTRL_EMPTY` slot; fall back to `insert_slow`.
+    Tombstone,
+}
+
 impl<K, V, S> ZiporaHashMap<K, V, S>
 where
     K: Hash + Eq + Clone,
     V: Clone,
     S: BuildHasher,
 {
-    /// Hash a key using the configured hasher
-    #[inline(always)]
-    pub(super) fn hash_key(&self, key: &K) -> u64 {
-        self.hash_builder.hash_one(key)
-    }
-
     /// Hash a borrowed key using the configured hasher
     #[inline(always)]
     pub(super) fn hash_key_borrowed<Q>(&self, key: &Q) -> u64
@@ -125,23 +165,41 @@ where
     }
 
     /// Cold path for `insert`: handles table growth (`occupied >= load_limit` or
-    /// zero-capacity initial allocation), post-probe retry, and `SmallInline` storage.
+    /// zero-capacity initial allocation), tombstone-cluster insertion, and `SmallInline` storage.
     #[cold]
     #[inline(never)]
-    pub(super) fn grow_and_insert(&mut self, key: K, value: V, hash: u64) -> Result<Option<V>> {
+    pub(super) fn insert_slow(&mut self, key: K, value: V, hash: u64) -> Result<Option<V>> {
+        if let HashMapStorage::Standard(table) = &self.storage
+            && (table.capacity() == 0 || self.occupied >= table.load_limit)
+        {
+            self.resize_storage()?;
+        }
+
         let res = match &mut self.storage {
-            HashMapStorage::Standard(_) => {
-                self.resize_storage()?;
-                if let HashMapStorage::Standard(table) = &mut self.storage {
-                    Self::insert_standard(&self.hash_builder, table, key, value, hash).map_err(
-                        |_| {
-                            crate::error::ZiporaError::invalid_state("Hash table full after resize")
-                        },
-                    )
-                } else {
-                    Err(crate::error::ZiporaError::invalid_state(
-                        "Storage type changed during resize",
-                    ))
+            HashMapStorage::Standard(table) => {
+                match Self::insert_standard(&self.hash_builder, table, key, value, hash) {
+                    Ok(res) => Ok(res),
+                    Err((retry_key, retry_val)) => {
+                        self.resize_storage()?;
+                        if let HashMapStorage::Standard(table) = &mut self.storage {
+                            Self::insert_standard(
+                                &self.hash_builder,
+                                table,
+                                retry_key,
+                                retry_val,
+                                hash,
+                            )
+                            .map_err(|_| {
+                                crate::error::ZiporaError::invalid_state(
+                                    "Hash table full after resize",
+                                )
+                            })
+                        } else {
+                            Err(crate::error::ZiporaError::invalid_state(
+                                "Storage type changed during resize",
+                            ))
+                        }
+                    }
                 }
             }
             HashMapStorage::SmallInline {
@@ -279,7 +337,48 @@ where
         }
     }
 
+    /// Fast-path probe for `insert` when `table` is known to be below `load_limit`
+    /// (`table.capacity() >= GROUP_WIDTH` and at least one `CTRL_EMPTY` slot exists).
     #[inline(always)]
+    pub(super) fn probe_fast_insert_slot(
+        table: &StandardTable<K, V>,
+        key: &K,
+        hash: u64,
+        h2: u8,
+    ) -> FastProbeSlot {
+        debug_assert!(table.capacity() >= GROUP_WIDTH);
+        let mask = table.mask;
+        let ctrl_ptr = table.ctrl.as_ptr();
+        let slots_ptr = table.slots.as_ptr();
+        let mut pos = (hash as usize) & mask;
+
+        loop {
+            let (mut matches, avail) = group_match_byte_and_avail(ctrl_ptr, pos, h2);
+            while matches != 0 {
+                let lane = matches.trailing_zeros() as usize;
+                let idx = (pos + lane) & mask;
+                // SAFETY: `idx < capacity` and `ctrl[idx] == h2` (`< 0x80`), so `slots[idx]` is initialized.
+                let (existing_k, _) = unsafe { (*slots_ptr.add(idx)).assume_init_ref() };
+                if existing_k == key {
+                    return FastProbeSlot::Found(idx);
+                }
+                matches &= matches - 1;
+            }
+
+            if avail != 0 {
+                let lane = avail.trailing_zeros() as usize;
+                // SAFETY: `pos + lane < capacity + GROUP_WIDTH == table.ctrl.len()`.
+                if unsafe { *ctrl_ptr.add(pos + lane) } == CTRL_EMPTY {
+                    return FastProbeSlot::Empty((pos + lane) & mask);
+                }
+                return FastProbeSlot::Tombstone;
+            }
+
+            pos = (pos + GROUP_WIDTH) & mask;
+        }
+    }
+
+    #[inline]
     pub(super) fn insert_standard(
         _hash_builder: &S,
         table: &mut StandardTable<K, V>,
@@ -477,19 +576,17 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let capacity = table.capacity();
-        if capacity == 0 {
+        let mask = table.mask;
+        if mask == 0 {
             return None;
         }
 
-        let mask = table.mask;
         let h2 = h2_tag(hash);
         let ctrl_ptr = table.ctrl.as_ptr();
         let slots_ptr = table.slots.as_ptr();
         let mut pos = (hash as usize) & mask;
-        let groups = (capacity >> 4).max(1);
 
-        for _ in 0..groups {
+        loop {
             let mut matches = group_match_byte(ctrl_ptr, pos, h2);
             while matches != 0 {
                 let lane = matches.trailing_zeros() as usize;
@@ -506,8 +603,6 @@ where
             }
             pos = (pos + GROUP_WIDTH) & mask;
         }
-
-        None
     }
 
     pub(super) fn get_small_inline<'a, Q>(
