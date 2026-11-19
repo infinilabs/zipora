@@ -22,7 +22,6 @@
 use crate::error::Result;
 use crate::hash_map::cache_locality::CacheMetrics;
 use crate::hash_map::config::{HashStorageStrategy, OptimizationStrategy, ZiporaHashMapConfig};
-use crate::hash_map::simd_string_ops::{SimdStringOps, get_global_simd_ops};
 use crate::hash_map::storage::*;
 use crate::memory::cache_layout::{CacheLayoutConfig, CacheOptimizedAllocator};
 use ahash::RandomState;
@@ -30,6 +29,9 @@ use std::borrow::Borrow;
 use std::fmt;
 use std::hash::{BuildHasher, Hash};
 use std::mem::MaybeUninit;
+use std::sync::{LazyLock, OnceLock};
+
+static DEFAULT_CACHE_METRICS: LazyLock<CacheMetrics> = LazyLock::new(CacheMetrics::new);
 
 /// Unified hash map implementation with strategy-based configuration
 ///
@@ -70,19 +72,8 @@ where
     V: Clone,
     S: BuildHasher,
 {
-    /// Configuration strategy
-    pub(super) config: ZiporaHashMapConfig,
     /// Hash builder
     pub(super) hash_builder: S,
-    /// Internal storage implementation
-    pub(super) storage: HashMapStorage<K, V>,
-    /// Performance statistics
-    pub(super) stats: HashMapStats,
-    /// SIMD operations for acceleration
-    pub(super) _simd_ops: &'static SimdStringOps,
-    /// Cache optimization components
-    pub(super) _cache_allocator: Option<CacheOptimizedAllocator>,
-    pub(super) cache_metrics: CacheMetrics,
     /// Live element counter for O(1) len()
     pub(super) len: usize,
     /// Slots claimed in the Standard table, counting tombstones.
@@ -100,6 +91,14 @@ where
     /// their slot outright, do not subtract); the migration, like a rehash,
     /// resets it to the number of entries it moves into the fallback table.
     pub(super) occupied: usize,
+    /// Performance statistics
+    pub(super) stats: HashMapStats,
+    /// Internal storage implementation
+    pub(super) storage: HashMapStorage<K, V>,
+    /// Configuration strategy
+    pub(super) config: ZiporaHashMapConfig,
+    /// Lazily initialized cache-optimized allocator for configs that enable it
+    pub(super) _cache_allocator: OnceLock<Box<CacheOptimizedAllocator>>,
 }
 
 /// Performance statistics
@@ -182,29 +181,35 @@ where
             config.load_factor = 0.75;
         }
 
-        let simd_ops = get_global_simd_ops();
-        let cache_allocator = match &config.optimization_strategy {
+        let storage = Self::create_storage(&config)?;
+
+        Ok(Self {
+            hash_builder,
+            len: 0,
+            occupied: 0,
+            stats: HashMapStats::default(),
+            storage,
+            config,
+            _cache_allocator: OnceLock::new(),
+        })
+    }
+
+    /// Lazily obtain the cache-optimized allocator for configurations that enable it.
+    pub(super) fn _cache_allocator(&self) -> Option<&CacheOptimizedAllocator> {
+        match &self.config.optimization_strategy {
             OptimizationStrategy::CacheAware { .. }
             | OptimizationStrategy::HighPerformance {
                 cache_optimized: true,
                 ..
-            } => Some(CacheOptimizedAllocator::new(CacheLayoutConfig::default())),
+            } => Some(
+                self._cache_allocator
+                    .get_or_init(|| {
+                        Box::new(CacheOptimizedAllocator::new(CacheLayoutConfig::default()))
+                    })
+                    .as_ref(),
+            ),
             _ => None,
-        };
-
-        let storage = Self::create_storage(&config)?;
-
-        Ok(Self {
-            config,
-            hash_builder,
-            storage,
-            stats: HashMapStats::default(),
-            _simd_ops: simd_ops,
-            _cache_allocator: cache_allocator,
-            cache_metrics: CacheMetrics::new(),
-            len: 0,
-            occupied: 0,
-        })
+        }
     }
 
     /// Create storage based on strategy configuration
@@ -272,75 +277,33 @@ where
     }
 
     /// Insert a key-value pair
-    #[inline]
+    #[inline(always)]
     pub fn insert(&mut self, key: K, value: V) -> Result<Option<V>> {
         self.stats.insertions += 1;
 
         let hash = self.hash_key(&key);
 
-        // Grow before the table gets dense. insert_standard only reports
-        // failure when there is neither an empty slot nor a reusable
-        // tombstone left, i.e. at 100% occupancy, and linear probing has
-        // degraded to O(capacity) long before that — get_standard stops only
-        // on an empty slot, so once the table is full every miss scans all of
-        // it. config.load_factor was previously never read on this path.
-        // The Standard table a SmallInline map migrates to once its 16 inline
-        // slots are full gets the same check inside insert_small_inline, so
-        // that an unmigrated SmallInline insert does not pay for it.
-        if let HashMapStorage::Standard(table) = &self.storage
-            && table.capacity() > 0
-            && self.occupied >= table.load_limit
+        // Fast path: Standard storage below its load-factor limit (`load_limit`
+        // is `0` for a zero-capacity table, so `self.occupied < table.load_limit`
+        // also routes initial growth through the cold path).
+        if let HashMapStorage::Standard(table) = &mut self.storage
+            && self.occupied < table.load_limit
         {
-            self.resize_storage()?;
-        }
-
-        let res = match &mut self.storage {
-            HashMapStorage::Standard(table) => {
-                // Try insertion first
-                match Self::insert_standard(&self.hash_builder, table, key, value, hash) {
-                    Ok(result) => Ok(result),
-                    Err((key, value)) => {
-                        // Table is full, resize and retry
-                        self.resize_storage()?;
-                        // Retry insertion after resize
-                        if let HashMapStorage::Standard(table) = &mut self.storage {
-                            Self::insert_standard(&self.hash_builder, table, key, value, hash)
-                                .map_err(|_| {
-                                    crate::error::ZiporaError::invalid_state(
-                                        "Hash table full after resize",
-                                    )
-                                })
-                        } else {
-                            Err(crate::error::ZiporaError::invalid_state(
-                                "Storage type changed during resize",
-                            ))
-                        }
+            match Self::insert_standard(&self.hash_builder, table, key, value, hash) {
+                Ok(res) => {
+                    if res.is_none() {
+                        self.len += 1;
+                        self.occupied += 1;
                     }
+                    return Ok(res);
+                }
+                Err((retry_key, retry_val)) => {
+                    return self.grow_and_insert(retry_key, retry_val, hash);
                 }
             }
-            HashMapStorage::SmallInline {
-                inline_data,
-                fallback,
-                len,
-            } => Self::insert_small_inline(
-                inline_data,
-                fallback,
-                len,
-                key,
-                value,
-                hash,
-                &self.hash_builder,
-                self.config.load_factor,
-                &mut self.occupied,
-                &mut self.stats.rehashes,
-            ),
-        }?;
-
-        if res.is_none() {
-            self.len += 1;
-            self.occupied += 1;
         }
-        Ok(res)
+
+        self.grow_and_insert(key, value, hash)
     }
 
     /// Get a value by key
@@ -381,7 +344,7 @@ where
 
     /// Get cache metrics (if cache optimization enabled)
     pub fn cache_metrics(&self) -> &CacheMetrics {
-        &self.cache_metrics
+        &DEFAULT_CACHE_METRICS
     }
 
     /// Get a mutable reference to a value by key

@@ -1603,3 +1603,41 @@ fn test_s48_r9_large_load_factor_growth() {
         assert_eq!(m.get(&i), Some(&(i * 10)));
     }
 }
+
+#[test]
+fn test_v2_api_surface_is_preserved() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ZiporaHashMap<u64, u64>>();
+    let mut m: ZiporaHashMap<u64, u64> = ZiporaHashMap::new().unwrap();
+    for i in 0..10_000u64 {
+        assert_eq!(m.insert(i, i * 2).unwrap(), None);
+    }
+    assert_eq!(m.insert(7, 0).unwrap(), Some(14));
+    assert_eq!(m.len(), 10_000);
+    assert_eq!(m.get(&9_999), Some(&19_998));
+    assert_eq!(m.remove(&9_999), Some(19_998));
+    assert_eq!(m.iter().count(), m.len());
+    assert!(m.stats().insertions >= 10_000);
+    let _ = m.cache_metrics();
+    let s = ZiporaHashMap::<u64, u64>::with_config(ZiporaHashMapConfig::small_inline(16)).unwrap();
+    assert_eq!(s.capacity(), 16);
+    // `with_capacity` counts slots (`max(16).next_power_of_two()`), not entries.
+    assert_eq!(
+        ZiporaHashMap::<u64, u64>::with_capacity(100)
+            .unwrap()
+            .capacity(),
+        128
+    );
+    // A user-set `load_factor` decides when the table grows: 16 slots * 0.5 = 8 entries.
+    let mut lf = ZiporaHashMap::<u64, u64>::with_config(ZiporaHashMapConfig {
+        load_factor: 0.5,
+        ..ZiporaHashMapConfig::default()
+    })
+    .unwrap();
+    for i in 0..8u64 {
+        lf.insert(i, i).unwrap();
+    }
+    assert_eq!(lf.capacity(), 16);
+    lf.insert(8, 8).unwrap();
+    assert_eq!(lf.capacity(), 32);
+}

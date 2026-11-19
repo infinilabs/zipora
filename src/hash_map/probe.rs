@@ -124,7 +124,54 @@ where
         false
     }
 
+    /// Cold path for `insert`: handles table growth (`occupied >= load_limit` or
+    /// zero-capacity initial allocation), post-probe retry, and `SmallInline` storage.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn grow_and_insert(&mut self, key: K, value: V, hash: u64) -> Result<Option<V>> {
+        let res = match &mut self.storage {
+            HashMapStorage::Standard(_) => {
+                self.resize_storage()?;
+                if let HashMapStorage::Standard(table) = &mut self.storage {
+                    Self::insert_standard(&self.hash_builder, table, key, value, hash).map_err(
+                        |_| {
+                            crate::error::ZiporaError::invalid_state("Hash table full after resize")
+                        },
+                    )
+                } else {
+                    Err(crate::error::ZiporaError::invalid_state(
+                        "Storage type changed during resize",
+                    ))
+                }
+            }
+            HashMapStorage::SmallInline {
+                inline_data,
+                fallback,
+                len,
+            } => Self::insert_small_inline(
+                inline_data,
+                fallback,
+                len,
+                key,
+                value,
+                hash,
+                &self.hash_builder,
+                self.config.load_factor,
+                &mut self.occupied,
+                &mut self.stats.rehashes,
+            ),
+        }?;
+
+        if res.is_none() {
+            self.len += 1;
+            self.occupied += 1;
+        }
+        Ok(res)
+    }
+
     /// Helper to resize/rehash a `Standard` table in place.
+    #[cold]
+    #[inline(never)]
     pub(super) fn resize_standard_entries(
         hash_builder: &S,
         table: &mut StandardTable<K, V>,
@@ -193,6 +240,8 @@ where
     }
 
     /// Resize the storage to accommodate more elements
+    #[cold]
+    #[inline(never)]
     pub(super) fn resize_storage(&mut self) -> Result<()> {
         let live = self.len;
         let load_factor = self.config.load_factor;
@@ -230,7 +279,7 @@ where
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn insert_standard(
         _hash_builder: &S,
         table: &mut StandardTable<K, V>,
@@ -291,6 +340,8 @@ where
         }
     }
 
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)] // internal inline-storage probe helper; destructured fields avoid self borrow split
     pub(super) fn insert_small_inline(
         inline_data: &mut InlineStorage<K, V>,
