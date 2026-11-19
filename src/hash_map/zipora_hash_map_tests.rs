@@ -1641,3 +1641,69 @@ fn test_v2_api_surface_is_preserved() {
     lf.insert(8, 8).unwrap();
     assert_eq!(lf.capacity(), 32);
 }
+
+#[test]
+fn test_tombstone_flood_always_terminates() {
+    let mut configs = Vec::new();
+    let load_factors: &[f64] = if cfg!(miri) {
+        &[0.75, 1.0, 7.5]
+    } else {
+        &[0.05, 0.3, 0.5, 0.75, 0.875, 0.99, 1.0, 7.5, 0.0, f64::NAN]
+    };
+    let caps: &[usize] = if cfg!(miri) {
+        &[0, 16]
+    } else {
+        &[0, 1, 16, 17, 100, 1024]
+    };
+    for &lf in load_factors {
+        for &cap in caps {
+            configs.push((
+                format!("standard cap={cap} lf={lf}"),
+                ZiporaHashMapConfig {
+                    initial_capacity: cap,
+                    load_factor: lf,
+                    ..ZiporaHashMapConfig::default()
+                },
+            ));
+        }
+        let mut s = ZiporaHashMapConfig::small_inline(16);
+        s.load_factor = lf;
+        configs.push((format!("small_inline lf={lf}"), s));
+    }
+
+    let rounds = if cfg!(miri) { 48u64 } else { 3_000u64 };
+    let keep_alive = if cfg!(miri) { 20u64 } else { 40u64 };
+
+    for (name, cfg) in configs {
+        let mut m: ZiporaHashMap<u64, u64> = ZiporaHashMap::with_config(cfg).unwrap();
+        let mut next = 0u64;
+        for round in 0..rounds {
+            let n = 1 + round % 13;
+            for i in 0..n {
+                assert_eq!(m.insert(next + i, i).unwrap(), None, "{name}");
+            }
+            for i in 0..n {
+                assert_eq!(m.remove(&(next + i)), Some(i), "{name}");
+            }
+            next += n;
+            for j in 0..16u64 {
+                assert_eq!(m.get(&(u64::MAX - j - round)), None, "{name}");
+            }
+            assert_eq!(m.len(), 0, "{name}");
+        }
+        // Keep entries alive across churn as well.
+        for i in 0..keep_alive {
+            m.insert((1 << 40) | i, i).unwrap();
+        }
+        for round in 0..rounds {
+            m.insert(next, round).unwrap();
+            assert_eq!(m.remove(&next), Some(round), "{name}");
+            next += 1;
+            assert_eq!(m.get(&(u64::MAX - round)), None, "{name}");
+        }
+        for i in 0..keep_alive {
+            assert_eq!(m.get(&((1 << 40) | i)), Some(&i), "{name}");
+        }
+        assert_eq!(m.len(), keep_alive as usize, "{name}");
+    }
+}

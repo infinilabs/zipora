@@ -110,7 +110,7 @@ pub(super) enum FastProbeSlot {
     Empty(usize),
     /// Key already exists at initialized slot `idx`.
     Found(usize),
-    /// A `CTRL_DELETED` tombstone was encountered before any `CTRL_EMPTY` slot; fall back to `insert_slow`.
+    /// A `CTRL_DELETED` tombstone was encountered before any `CTRL_EMPTY` slot; fall back to `insert_non_fast`.
     Tombstone,
 }
 
@@ -164,11 +164,98 @@ where
         false
     }
 
-    /// Cold path for `insert`: handles table growth (`occupied >= load_limit` or
-    /// zero-capacity initial allocation), tombstone-cluster insertion, and `SmallInline` storage.
+    /// Non-inline insert path for `SmallInline` storage and `Standard` tombstone clusters
+    /// (compiled hot without `#[cold]`), delegating table growth and inline-to-heap
+    /// migration to the cold [`Self::grow_and_insert`] path.
+    #[inline(never)]
+    pub(super) fn insert_non_fast(&mut self, key: K, value: V, hash: u64) -> Result<Option<V>> {
+        let (key, value) = match &mut self.storage {
+            HashMapStorage::SmallInline {
+                inline_data,
+                fallback: None,
+                len,
+            } => {
+                let mut occ = inline_data.occupied;
+                while occ != 0 {
+                    let i = occ.trailing_zeros() as usize;
+                    // SAFETY: Bit `i` (`< 16`) is set in `inline_data.occupied`, so `_data[i]` is initialized.
+                    if unsafe { &(*inline_data._data.as_ptr().add(i)).assume_init_ref().0 } == &key
+                    {
+                        // SAFETY: Slot `i` is initialized and no active references exist; replace
+                        // `(K, V)` in place before dropping `old_k` so a panic in `K::drop` never
+                        // leaves slot `i` pointing at a dropped key.
+                        let (old_k, old_v) = unsafe {
+                            std::ptr::replace(inline_data._data[i].as_mut_ptr(), (key, value))
+                        };
+                        drop(old_k);
+                        return Ok(Some(old_v));
+                    }
+                    occ &= occ - 1;
+                }
+                if inline_data.occupied != 0xFFFF {
+                    let slot = inline_data.occupied.trailing_ones() as usize;
+                    // SAFETY: `inline_data.occupied != 0xFFFF` guarantees `slot < 16` and bit `slot` is 0.
+                    unsafe {
+                        std::ptr::write(inline_data._data[slot].as_mut_ptr(), (key, value));
+                    }
+                    inline_data.occupied |= 1 << slot;
+                    *len += 1;
+                    self.len += 1;
+                    self.occupied += 1;
+                    return Ok(None);
+                }
+                (key, value)
+            }
+            HashMapStorage::Standard(table) => {
+                if self.occupied < table.load_limit {
+                    match Self::insert_standard(&self.hash_builder, table, key, value, hash) {
+                        Ok(res) => {
+                            if res.is_none() {
+                                self.len += 1;
+                                self.occupied += 1;
+                            }
+                            return Ok(res);
+                        }
+                        Err(kv) => kv,
+                    }
+                } else {
+                    (key, value)
+                }
+            }
+            HashMapStorage::SmallInline {
+                fallback: Some(fb),
+                len,
+                ..
+            } => {
+                if let HashMapStorage::Standard(table) = fb.as_mut()
+                    && self.occupied < table.load_limit
+                {
+                    match Self::insert_standard(&self.hash_builder, table, key, value, hash) {
+                        Ok(res) => {
+                            if res.is_none() {
+                                *len += 1;
+                                self.len += 1;
+                                self.occupied += 1;
+                            }
+                            return Ok(res);
+                        }
+                        Err(kv) => kv,
+                    }
+                } else {
+                    (key, value)
+                }
+            }
+        };
+
+        self.grow_and_insert(key, value, hash)
+    }
+
+    /// Cold grow/migration path for `insert`: handles `Standard` initial allocation and
+    /// table growth (`occupied >= load_limit`), `SmallInline` 16->32 heap migration, and
+    /// `SmallInline` fallback table growth.
     #[cold]
     #[inline(never)]
-    pub(super) fn insert_slow(&mut self, key: K, value: V, hash: u64) -> Result<Option<V>> {
+    pub(super) fn grow_and_insert(&mut self, key: K, value: V, hash: u64) -> Result<Option<V>> {
         if let HashMapStorage::Standard(table) = &self.storage
             && (table.capacity() == 0 || self.occupied >= table.load_limit)
         {
@@ -206,7 +293,7 @@ where
                 inline_data,
                 fallback,
                 len,
-            } => Self::insert_small_inline(
+            } => Self::grow_or_migrate_small_inline(
                 inline_data,
                 fallback,
                 len,
@@ -337,10 +424,16 @@ where
         }
     }
 
-    /// Fast-path probe for `insert` when `table` is known to be below `load_limit`
-    /// (`table.capacity() >= GROUP_WIDTH` and at least one `CTRL_EMPTY` slot exists).
+    /// Fast-path probe for `insert` when `table` is below `load_limit`.
+    ///
+    /// # Safety
+    ///
+    /// - `table.capacity() >= GROUP_WIDTH` (so `table.ctrl.len() == table.capacity() + GROUP_WIDTH`
+    ///   and every 16-byte group load at `pos < table.capacity()` is in bounds).
+    /// - At least one slot in `table` must have control byte `CTRL_EMPTY` so the probe loop
+    ///   terminates. Both invariants hold whenever `occupied < table.load_limit`.
     #[inline(always)]
-    pub(super) fn probe_fast_insert_slot(
+    pub(super) unsafe fn probe_fast_insert_slot(
         table: &StandardTable<K, V>,
         key: &K,
         hash: u64,
@@ -400,7 +493,11 @@ where
         let groups = (capacity >> 4).max(1);
 
         for _ in 0..groups {
-            let mut matches = group_match_byte(ctrl_ptr, pos, h2);
+            let (mut matches, avail) = if first_avail_idx.is_none() {
+                group_match_byte_and_avail(ctrl_ptr, pos, h2)
+            } else {
+                (group_match_byte(ctrl_ptr, pos, h2), 0)
+            };
             while matches != 0 {
                 let lane = matches.trailing_zeros() as usize;
                 let idx = (pos + lane) & mask;
@@ -413,12 +510,19 @@ where
                 matches &= matches - 1;
             }
 
-            if first_avail_idx.is_none() {
-                let avail = group_match_empty_or_deleted(ctrl_ptr, pos);
-                if avail != 0 {
-                    let lane = avail.trailing_zeros() as usize;
-                    first_avail_idx = Some((pos + lane) & mask);
+            if first_avail_idx.is_none() && avail != 0 {
+                let lane = avail.trailing_zeros() as usize;
+                let candidate = (pos + lane) & mask;
+                // SAFETY: `pos + lane < capacity + GROUP_WIDTH == table.ctrl.len()`.
+                if unsafe { *ctrl_ptr.add(pos + lane) } == CTRL_EMPTY {
+                    table.set_ctrl(candidate, h2);
+                    // SAFETY: `candidate < capacity` and `ctrl[candidate]` was `CTRL_EMPTY` (uninitialized).
+                    unsafe {
+                        std::ptr::write(slots_ptr.add(candidate), MaybeUninit::new((key, value)));
+                    }
+                    return Ok(None);
                 }
+                first_avail_idx = Some(candidate);
             }
 
             if group_match_empty(ctrl_ptr, pos) != 0 {
@@ -441,8 +545,8 @@ where
 
     #[cold]
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)] // internal inline-storage probe helper; destructured fields avoid self borrow split
-    pub(super) fn insert_small_inline(
+    #[allow(clippy::too_many_arguments)] // internal cold migration/resize helper; destructured fields avoid self borrow split
+    pub(super) fn grow_or_migrate_small_inline(
         inline_data: &mut InlineStorage<K, V>,
         fallback: &mut Option<Box<HashMapStorage<K, V>>>,
         len: &mut usize,

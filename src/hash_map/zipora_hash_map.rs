@@ -21,15 +21,14 @@
 
 use crate::error::Result;
 use crate::hash_map::cache_locality::CacheMetrics;
-use crate::hash_map::config::{HashStorageStrategy, OptimizationStrategy, ZiporaHashMapConfig};
+use crate::hash_map::config::{HashStorageStrategy, ZiporaHashMapConfig};
 use crate::hash_map::storage::*;
-use crate::memory::cache_layout::{CacheLayoutConfig, CacheOptimizedAllocator};
 use ahash::RandomState;
 use std::borrow::Borrow;
 use std::fmt;
 use std::hash::{BuildHasher, Hash};
 use std::mem::MaybeUninit;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::LazyLock;
 
 static DEFAULT_CACHE_METRICS: LazyLock<CacheMetrics> = LazyLock::new(CacheMetrics::new);
 
@@ -73,9 +72,10 @@ where
     V: Clone,
     S: BuildHasher,
 {
-    /// Live element counter for O(1) len() (Cache Line 0: bytes `0..8`; also places
-    /// `hash_builder` at offset `8` so `RandomState`'s `[u64; 2]` pair sits at `0x18`,
-    /// avoiding 16-byte SLP `vpxor` fusion across 8-byte caller stack stores on Zen 3)
+    /// Live element counter for O(1) len() (Cache Line 0: bytes `0..8`; placing `len`
+    /// ahead of `hash_builder` also avoided a measured `[u8; 16]` slowdown in A/B runs,
+    /// suspected to be cross-width store-to-load forwarding stalls if two 8-byte key
+    /// loads are SLP-fused into a 128-bit load).
     pub(super) len: usize,
     /// Hash builder (Cache Line 0: bytes `8..40` for `ahash::RandomState`)
     pub(super) hash_builder: S,
@@ -100,8 +100,6 @@ where
     pub(super) storage: HashMapStorage<K, V>,
     /// Configuration strategy
     pub(super) config: ZiporaHashMapConfig,
-    /// Lazily initialized cache-optimized allocator for configs that enable it
-    pub(super) _cache_allocator: OnceLock<Box<CacheOptimizedAllocator>>,
 }
 
 /// Performance statistics
@@ -194,26 +192,7 @@ where
             stats: HashMapStats::default(),
             storage,
             config,
-            _cache_allocator: OnceLock::new(),
         })
-    }
-
-    /// Lazily obtain the cache-optimized allocator for configurations that enable it.
-    pub(super) fn _cache_allocator(&self) -> Option<&CacheOptimizedAllocator> {
-        match &self.config.optimization_strategy {
-            OptimizationStrategy::CacheAware { .. }
-            | OptimizationStrategy::HighPerformance {
-                cache_optimized: true,
-                ..
-            } => Some(
-                self._cache_allocator
-                    .get_or_init(|| {
-                        Box::new(CacheOptimizedAllocator::new(CacheLayoutConfig::default()))
-                    })
-                    .as_ref(),
-            ),
-            _ => None,
-        }
     }
 
     /// Create storage based on strategy configuration
@@ -287,14 +266,16 @@ where
         let hash = self.hash_builder.hash_one(&key);
 
         // Fast path: Standard storage below its load-factor limit (`load_limit`
-        // is `0` for a zero-capacity table, and `<= capacity - 1` otherwise, so
-        // `self.occupied < table.load_limit` guarantees `capacity >= 16` and at
-        // least one `CTRL_EMPTY` slot in `table`).
+        // is `0` for a zero-capacity table, and `<= capacity - 1` otherwise).
         if let HashMapStorage::Standard(table) = &mut self.storage
             && self.occupied < table.load_limit
         {
             let h2 = h2_tag(hash);
-            match Self::probe_fast_insert_slot(table, &key, hash, h2) {
+            // SAFETY: `self.occupied < table.load_limit` guarantees
+            // `table.capacity() >= GROUP_WIDTH` (`load_limit == 0` when
+            // `capacity == 0`) and at least one `CTRL_EMPTY` slot in `table`
+            // (`load_limit <= capacity - 1`).
+            match unsafe { Self::probe_fast_insert_slot(table, &key, hash, h2) } {
                 crate::hash_map::probe::FastProbeSlot::Empty(idx) => {
                     table.set_ctrl(idx, h2);
                     // SAFETY: `idx < table.capacity()` and `ctrl[idx]` was `CTRL_EMPTY` (uninitialized).
@@ -319,7 +300,7 @@ where
             }
         }
 
-        self.insert_slow(key, value, hash)
+        self.insert_non_fast(key, value, hash)
     }
 
     /// Get a value by key
