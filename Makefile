@@ -229,8 +229,8 @@ tsan_cspp:
 	$(CARGO) +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu \
 		--release --lib fsa::cspp_trie_concurrent
 
-# LockFreeMemoryPool and FixedCapacityMemoryPool TSAN stress (plan.md 6.3, S3).
-# Same recipe as tsan_cspp; drives both pools' multi-threaded alloc/free stress
+# LockFreeMemoryPool, FixedCapacityMemoryPool, and SecureMemoryPool TSAN stress (plan.md 6.3, S3, Task 3.3).
+# Same recipe as tsan_cspp; drives all three pools' multi-threaded alloc/free stress
 # tests under the thread sanitizer. Run periodically — CI is build-only by policy.
 tsan_pool:
 	CARGO_TARGET_DIR=target-tsan \
@@ -243,6 +243,11 @@ tsan_pool:
 	TSAN_OPTIONS="suppressions=$(CURDIR)/tsan.supp" \
 	$(CARGO) +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu \
 		--release --lib memory::fixed_capacity_pool
+	CARGO_TARGET_DIR=target-tsan \
+	RUSTFLAGS="-Zsanitizer=thread --cfg crossbeam_sanitize" \
+	TSAN_OPTIONS="suppressions=$(CURDIR)/tsan.supp" \
+	$(CARGO) +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu \
+		--release --lib memory::secure_pool
 
 # Thread and concurrency TSAN stress (plan.md C10). Runs src/thread and
 # src/concurrency (atomic_ext, linux_futex, instance_tls, work_stealing,
@@ -282,11 +287,13 @@ miri_core:
 #
 # `memory::cache` needs -Zmiri-disable-isolation: detect_numa_nodes() reads
 # /sys/devices/system/node, and Miri's isolation blocks `open`.
+# `memory::secure_pool` needs -Zmiri-disable-isolation (SystemTime::now() in
+# SecureChunk::new) plus -Zmiri-tree-borrows -Zmiri-ignore-leaks (crossbeam-epoch).
 #
-# The seven lines are seven separate Miri runs and the whole target takes the
+# The eight lines are eight separate Miri runs and the whole target takes the
 # better part of an hour. make stops at the first failing line, so a failure in
 # an early suite means the later ones did not run at all -- read the output for
-# seven `test result:` lines before calling the target green.
+# eight `test result:` lines before calling the target green.
 miri_pool:
 	$(CARGO_MIRI) test --lib memory::fixed_capacity_pool
 	$(CARGO_MIRI) test --lib memory::five_level_pool
@@ -295,6 +302,7 @@ miri_pool:
 	MIRIFLAGS="-Zmiri-disable-isolation" $(CARGO_MIRI) test --lib memory::cache -- --test-threads=1
 	$(CARGO_MIRI) test --lib memory::simd_ops
 	$(CARGO_MIRI) test --lib memory::prefetch
+	MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-tree-borrows -Zmiri-ignore-leaks" $(CARGO_MIRI) test --lib memory::secure_pool -- --test-threads=1
 
 # SIMD-adjacent modules under Miri. `bit_ops.rs` (`has_popcnt()`),
 # `simd_search.rs` (`has_avx2()`/`has_sse2()`), and

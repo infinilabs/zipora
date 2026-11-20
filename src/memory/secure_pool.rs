@@ -40,7 +40,6 @@ use crate::simd::Operation;
 use crate::simd::adaptive::AdaptiveSimdSelector;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -449,9 +448,11 @@ impl Default for SecurePoolStats {
 struct ChunkHeader {
     magic: u64,
     size: usize,
-    // u64 generation: a u32 counter can wrap under sustained allocation churn,
-    // letting a stale pointer's generation collide with a live chunk's.
-    generation: u64,
+    // Bit 63 (`CHUNK_LIVE_BIT`): 1 while handed out, 0 while free in a cache or stack.
+    // Bits 0..56 (`GENERATION_MASK`): 56-bit generation counter (never 0 while valid);
+    // a u32 counter can wrap under sustained allocation churn, letting a stale pointer's
+    // generation collide with a live chunk's.
+    state_gen: AtomicU64,
     allocation_time: u64,
     pool_id: u32,
     canary: u32,
@@ -469,16 +470,37 @@ struct ChunkFooter {
 
 const MIN_CHUNK_ALIGN: usize = 8;
 const GENERATION_MASK: u64 = (1u64 << 56) - 1;
+/// Bit 63 in `ChunkHeader::state_gen`: set while handed out, clear while cached/free.
+const CHUNK_LIVE_BIT: u64 = 1u64 << 63;
+/// Split the 56-bit generation into a 28-bit pool-assigned chunk sequence and a 28-bit
+/// per-chunk reuse counter (`1..=REUSE_MASK`) so recycling bumps generation locally without
+/// contending on `SecureMemoryPool::next_generation` until 2^28 - 1 reuses of one chunk.
+const REUSE_BITS: u32 = 28;
+const REUSE_MASK: u64 = (1u64 << REUSE_BITS) - 1;
+const CHUNK_SEQ_MASK: u64 = (1u64 << (56 - REUSE_BITS)) - 1;
 
 const _: () = assert!(
-    std::mem::size_of::<ChunkHeader>().is_multiple_of(MIN_CHUNK_ALIGN)
+    (CHUNK_LIVE_BIT & GENERATION_MASK) == 0
+        && std::mem::size_of::<ChunkHeader>().is_multiple_of(MIN_CHUNK_ALIGN)
         && std::mem::align_of::<ChunkHeader>() <= MIN_CHUNK_ALIGN
         && std::mem::align_of::<ChunkFooter>() <= MIN_CHUNK_ALIGN
         && std::mem::align_of::<usize>() <= MIN_CHUNK_ALIGN
 );
 
 #[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<ChunkHeader>() == 40);
+
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<SecureChunk>() == 32);
+
+enum ReleaseError {
+    /// `state_gen` did not equal `CHUNK_LIVE_BIT | handle_gen`: double-free or stale handle.
+    /// Caller must NOT deallocate or re-cache the chunk.
+    StateMismatch { actual: u64 },
+    /// `state_gen` CAS succeeded (caller holds exclusive ownership), but header or footer
+    /// integrity validation failed. Caller frees the chunk to the OS and does NOT re-cache it.
+    Corrupted(ZiporaError),
+}
 
 /// Secure wrapper around memory chunks with validation.
 ///
@@ -585,7 +607,7 @@ impl SecureChunk {
             header_ptr.write(ChunkHeader {
                 magic: CHUNK_HEADER_MAGIC,
                 size,
-                generation,
+                state_gen: AtomicU64::new(CHUNK_LIVE_BIT | generation),
                 pool_id,
                 allocation_time: current_time_nanos(),
                 canary,
@@ -618,73 +640,205 @@ impl SecureChunk {
     // Note: new_from_ptr method temporarily removed to simplify compilation
     // Would be used for NUMA-aware allocations in the future
 
-    /// Validate chunk integrity
-    fn validate(&self) -> Result<()> {
-        let generation = self.generation();
-        let header_size = std::mem::size_of::<ChunkHeader>();
-        // SAFETY: new() places ChunkHeader immediately preceding data_ptr at raw_ptr + (payload_offset - header_size)
-        let header_ptr = unsafe { self.ptr.as_ptr().sub(header_size) as *const ChunkHeader };
-        // SAFETY: header_ptr valid, aligned to ChunkHeader, from allocation
-        let header = unsafe { &*header_ptr };
+    #[inline]
+    fn header_ptr(&self) -> *mut ChunkHeader {
+        // SAFETY: `new()` places `ChunkHeader` immediately preceding `self.ptr` within the
+        // chunk allocation at an `align_of::<ChunkHeader>()`-aligned offset.
+        unsafe { self.ptr.as_ptr().sub(std::mem::size_of::<ChunkHeader>()) as *mut ChunkHeader }
+    }
 
-        // Validate header
+    #[inline]
+    fn footer_ptr(&self) -> *mut ChunkFooter {
+        // SAFETY: `new()` places `ChunkFooter` at `self.ptr.add(padded_payload_size(self.size))`
+        // within the chunk allocation at an `align_of::<ChunkFooter>()`-aligned offset.
+        unsafe { self.ptr.as_ptr().add(padded_payload_size(self.size)) as *mut ChunkFooter }
+    }
+
+    #[inline]
+    fn set_generation(&mut self, generation: u64) {
+        self.gen_and_align_shift =
+            (self.gen_and_align_shift & !GENERATION_MASK) | (generation & GENERATION_MASK);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn diagnose_integrity_error(
+        &self,
+        header: &ChunkHeader,
+        footer: &ChunkFooter,
+        observed_state_gen: u64,
+        expected_state_gen: u64,
+        expected_gen: u64,
+    ) -> ZiporaError {
         if header.magic != CHUNK_HEADER_MAGIC {
-            return Err(ZiporaError::invalid_data(format!(
+            return ZiporaError::invalid_data(format!(
                 "Header corruption detected: magic={:#x}, expected={:#x}",
                 header.magic, CHUNK_HEADER_MAGIC
-            )));
+            ));
         }
-
-        if header.generation != generation {
-            return Err(ZiporaError::invalid_data(format!(
-                "Generation mismatch: header={}, chunk={}",
-                header.generation, generation
-            )));
+        if observed_state_gen != expected_state_gen {
+            return ZiporaError::invalid_data(format!(
+                "Generation/state mismatch: header={:#x}, expected={:#x}",
+                observed_state_gen, expected_state_gen
+            ));
         }
-
         if header.pool_id != self.pool_id {
-            return Err(ZiporaError::invalid_data(format!(
+            return ZiporaError::invalid_data(format!(
                 "Pool ID mismatch: header={}, chunk={}",
                 header.pool_id, self.pool_id
-            )));
+            ));
         }
-
         if header.canary != self.canary {
-            return Err(ZiporaError::invalid_data(format!(
+            return ZiporaError::invalid_data(format!(
                 "Header canary mismatch: header={:#x}, chunk={:#x}",
                 header.canary, self.canary
-            )));
+            ));
         }
-
-        // Validate footer
-        // SAFETY: ptr valid from allocation, padded offset matches new()
-        let footer_ptr =
-            unsafe { self.ptr.as_ptr().add(padded_payload_size(self.size)) as *const ChunkFooter };
-        // SAFETY: footer_ptr valid, aligned to ChunkFooter, from allocation
-        let footer = unsafe { &*footer_ptr };
-
         if footer.magic != CHUNK_FOOTER_MAGIC {
-            return Err(ZiporaError::invalid_data(format!(
+            return ZiporaError::invalid_data(format!(
                 "Footer corruption detected: magic={:#x}, expected={:#x}",
                 footer.magic, CHUNK_FOOTER_MAGIC
-            )));
+            ));
         }
-
         if footer.canary != self.canary {
-            return Err(ZiporaError::invalid_data(format!(
+            return ZiporaError::invalid_data(format!(
                 "Footer canary mismatch: footer={:#x}, chunk={:#x}",
                 footer.canary, self.canary
-            )));
+            ));
+        }
+        ZiporaError::invalid_data(format!(
+            "Footer generation mismatch: footer={}, chunk={}",
+            footer.generation, expected_gen
+        ))
+    }
+
+    #[inline]
+    fn validate_with_expected_state(
+        &self,
+        expected_state_gen: u64,
+        expected_gen: u64,
+    ) -> Result<()> {
+        // SAFETY: `header_ptr()` and `footer_ptr()` are valid, aligned, initialized regions
+        // belonging to this live or exclusively held chunk.
+        let (header, footer) = unsafe { (&*self.header_ptr(), &*self.footer_ptr()) };
+        let observed_state_gen = header.state_gen.load(Ordering::Acquire);
+        if header.magic == CHUNK_HEADER_MAGIC
+            && observed_state_gen == expected_state_gen
+            && header.pool_id == self.pool_id
+            && header.canary == self.canary
+            && footer.magic == CHUNK_FOOTER_MAGIC
+            && footer.canary == self.canary
+            && footer.generation == expected_gen
+        {
+            Ok(())
+        } else {
+            Err(self.diagnose_integrity_error(
+                header,
+                footer,
+                observed_state_gen,
+                expected_state_gen,
+                expected_gen,
+            ))
+        }
+    }
+
+    /// Validate live chunk integrity
+    fn validate(&self) -> Result<()> {
+        let generation = self.generation();
+        self.validate_with_expected_state(CHUNK_LIVE_BIT | generation, generation)
+    }
+
+    /// Validate a free chunk held in a cache
+    fn validate_free(&self) -> Result<()> {
+        let generation = self.generation();
+        self.validate_with_expected_state(generation, generation)
+    }
+
+    /// Validate a popped free chunk once, bump its generation, and mark it live (`Release`).
+    #[inline]
+    fn validate_and_activate(&mut self, next_gen: impl FnOnce(u64) -> u64) -> Result<()> {
+        let old_gen = self.generation();
+        let header_ptr = self.header_ptr();
+        let footer_ptr = self.footer_ptr();
+        // SAFETY: The caller popped this chunk exclusively from a cache or lock-free stack,
+        // so no other thread owns its non-atomic header/footer fields.
+        let header = unsafe { &*header_ptr };
+        let observed_state_gen = header.state_gen.load(Ordering::Acquire);
+        // SAFETY: `footer_ptr` is aligned and within this exclusively held chunk; the shared
+        // borrow ends before mutating `(*footer_ptr).generation` below.
+        let footer_ok = {
+            let footer = unsafe { &*footer_ptr };
+            footer.magic == CHUNK_FOOTER_MAGIC
+                && footer.canary == self.canary
+                && footer.generation == old_gen
+        };
+        if header.magic != CHUNK_HEADER_MAGIC
+            || observed_state_gen != old_gen
+            || header.pool_id != self.pool_id
+            || header.canary != self.canary
+            || !footer_ok
+        {
+            // SAFETY: `footer_ptr` remains valid for diagnostic reads.
+            let footer = unsafe { &*footer_ptr };
+            return Err(self.diagnose_integrity_error(
+                header,
+                footer,
+                observed_state_gen,
+                old_gen,
+                old_gen,
+            ));
         }
 
-        if footer.generation != generation {
-            return Err(ZiporaError::invalid_data(format!(
-                "Footer generation mismatch: footer={}, chunk={}",
-                footer.generation, generation
-            )));
+        let new_gen = next_gen(old_gen) & GENERATION_MASK;
+        // Write footer generation before publishing `CHUNK_LIVE_BIT | new_gen` with Release so
+        // any subsequent Acquire CAS in `release_and_validate` observes the updated footer.
+        // SAFETY: This chunk is exclusively owned while `CHUNK_LIVE_BIT` is clear, and no
+        // reference to `ChunkFooter` is live.
+        unsafe {
+            (*footer_ptr).generation = new_gen;
         }
-
+        header
+            .state_gen
+            .store(CHUNK_LIVE_BIT | new_gen, Ordering::Release);
+        self.set_generation(new_gen);
         Ok(())
+    }
+
+    /// Atomically transition `CHUNK_LIVE_BIT | gen -> gen` and validate header/footer once.
+    ///
+    /// Performing the atomic CAS on `state_gen` before reading non-atomic fields ensures
+    /// a double-free or stale-generation attempt never races with a thread that has recycled
+    /// the chunk and never deallocates or re-caches it.
+    #[inline]
+    fn release_and_validate(&self) -> std::result::Result<(), ReleaseError> {
+        let generation = self.generation();
+        let expected = CHUNK_LIVE_BIT | generation;
+        let header_ptr = self.header_ptr();
+        // SAFETY: `header_ptr` points to the aligned `ChunkHeader` written by `SecureChunk::new`.
+        // Projecting `&(*header_ptr).state_gen` touches only the atomic state word.
+        let state_gen = unsafe { &(*header_ptr).state_gen };
+        if let Err(actual) =
+            state_gen.compare_exchange(expected, generation, Ordering::AcqRel, Ordering::Acquire)
+        {
+            return Err(ReleaseError::StateMismatch { actual });
+        }
+
+        // SAFETY: The AcqRel CAS above succeeded, granting exclusive ownership of this chunk
+        // while `CHUNK_LIVE_BIT` is clear. Both `header_ptr` and `footer_ptr` are valid.
+        let (header, footer) = unsafe { (&*header_ptr, &*self.footer_ptr()) };
+        if header.magic == CHUNK_HEADER_MAGIC
+            && header.pool_id == self.pool_id
+            && header.canary == self.canary
+            && footer.magic == CHUNK_FOOTER_MAGIC
+            && footer.canary == self.canary
+            && footer.generation == generation
+        {
+            Ok(())
+        } else {
+            Err(ReleaseError::Corrupted(self.diagnose_integrity_error(
+                header, footer, generation, generation, generation,
+            )))
+        }
     }
 
     /// Zero the data area on the recycle path, with SIMD acceleration for large regions.
@@ -783,7 +937,7 @@ impl SecureChunk {
                 ChunkHeader {
                     magic: 0,
                     size: 0,
-                    generation: 0,
+                    state_gen: AtomicU64::new(0),
                     allocation_time: 0,
                     pool_id: 0,
                     canary: 0,
@@ -998,9 +1152,6 @@ pub struct SecureMemoryPool {
     hot_data_allocs: CachePadded<AtomicU64>,
     cold_data_allocs: CachePadded<AtomicU64>,
     huge_page_allocs: CachePadded<AtomicU64>,
-
-    // Allocation tracking for double-free detection (using usize for Send+Sync safety)
-    active_allocations: std::sync::RwLock<HashMap<usize, (u64, Instant)>>, // ptr_addr -> (generation, time)
 }
 
 impl std::fmt::Debug for SecureMemoryPool {
@@ -1054,8 +1205,33 @@ impl SecureMemoryPool {
             double_free_detected: CachePadded::new(AtomicU64::new(0)),
             local_cache_hits: CachePadded::new(AtomicU64::new(0)),
             cross_thread_steals: CachePadded::new(AtomicU64::new(0)),
-            active_allocations: std::sync::RwLock::new(HashMap::new()),
         }))
+    }
+
+    /// Assign a fresh pool-unique chunk sequence with reuse counter initialized to 1.
+    #[cold]
+    #[inline(never)]
+    fn next_chunk_generation(&self) -> u64 {
+        let seq = self.next_generation.fetch_add(1, Ordering::Relaxed) & CHUNK_SEQ_MASK;
+        (seq << REUSE_BITS) | 1
+    }
+
+    /// Advance a recycled chunk's generation locally without contending on `next_generation`.
+    #[inline]
+    fn bump_recycled_generation(&self, old_gen: u64) -> u64 {
+        if (old_gen & REUSE_MASK) < REUSE_MASK {
+            old_gen + 1
+        } else {
+            self.next_chunk_generation()
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_pop_corruption(&self, chunk: SecureChunk, e: ZiporaError) -> Result<SecurePooledPtr> {
+        self.corruption_detected.fetch_add(1, Ordering::Relaxed);
+        chunk.deallocate(self.config.zero_on_free);
+        Err(e)
     }
 
     /// Allocate a chunk from the pool with RAII guard and cache optimization.
@@ -1083,10 +1259,9 @@ impl SecureMemoryPool {
             self.local_cache_hits.fetch_add(1, Ordering::Relaxed);
             self.pool_hits.fetch_add(1, Ordering::Relaxed);
 
-            // Validate chunk before returning
-            if let Err(e) = chunk.validate() {
-                self.corruption_detected.fetch_add(1, Ordering::Relaxed);
-                return Err(e);
+            // Validate chunk once, bump generation, and mark it live (`Release`)
+            if let Err(e) = chunk.validate_and_activate(|old| self.bump_recycled_generation(old)) {
+                return self.handle_pop_corruption(chunk, e);
             }
 
             // Only allocate_new_chunk_optimized used to honour this flag, so a
@@ -1102,25 +1277,6 @@ impl SecureMemoryPool {
                 self.cold_data_allocs.fetch_add(1, Ordering::Relaxed);
             }
 
-            // Hot/cold separation temporarily simplified
-            // if self.config.enable_hot_cold_separation {
-            //     if let Ok(mut separator_guard) = self.hot_cold_separator.lock() {
-            //         if let Some(ref mut separator) = *separator_guard {
-            //             let access_count = if is_hot { self.config.hot_data_threshold + 1 } else { 1 };
-            //             separator.insert(chunk.as_ptr() as usize, access_count);
-            //         }
-            //     }
-            // }
-
-            // Track allocation
-            self.active_allocations
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
-                    chunk.as_ptr() as usize,
-                    (chunk.generation(), Instant::now()),
-                );
-
             return Ok(SecurePooledPtr {
                 chunk: Some(chunk),
                 pool: Arc::downgrade(self),
@@ -1132,10 +1288,9 @@ impl SecureMemoryPool {
             self.cross_thread_steals.fetch_add(1, Ordering::Relaxed);
             self.pool_hits.fetch_add(1, Ordering::Relaxed);
 
-            // Validate chunk before returning
-            if let Err(e) = chunk.validate() {
-                self.corruption_detected.fetch_add(1, Ordering::Relaxed);
-                return Err(e);
+            // Validate chunk once, bump generation, and mark it live (`Release`)
+            if let Err(e) = chunk.validate_and_activate(|old| self.bump_recycled_generation(old)) {
+                return self.handle_pop_corruption(chunk, e);
             }
 
             // Same gap as the local-cache hit above.
@@ -1150,15 +1305,6 @@ impl SecureMemoryPool {
                 self.cold_data_allocs.fetch_add(1, Ordering::Relaxed);
             }
 
-            // Track allocation
-            self.active_allocations
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
-                    chunk.as_ptr() as usize,
-                    (chunk.generation(), Instant::now()),
-                );
-
             return Ok(SecurePooledPtr {
                 chunk: Some(chunk),
                 pool: Arc::downgrade(self),
@@ -1167,7 +1313,7 @@ impl SecureMemoryPool {
 
         // Allocate new chunk with cache optimizations
         self.pool_misses.fetch_add(1, Ordering::Relaxed);
-        let generation = self.next_generation.fetch_add(1, Ordering::AcqRel);
+        let generation = self.next_chunk_generation();
         let chunk = self.allocate_new_chunk_optimized(generation, is_hot)?;
 
         // Track hot/cold allocation statistics
@@ -1177,15 +1323,6 @@ impl SecureMemoryPool {
             self.cold_data_allocs.fetch_add(1, Ordering::Relaxed);
         }
 
-        // Track allocation
-        self.active_allocations
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                chunk.as_ptr() as usize,
-                (chunk.generation(), Instant::now()),
-            );
-
         Ok(SecurePooledPtr {
             chunk: Some(chunk),
             pool: Arc::downgrade(self),
@@ -1194,65 +1331,44 @@ impl SecureMemoryPool {
 
     #[cold]
     #[inline(never)]
-    fn deallocate_corrupted(
-        &self,
-        chunk: SecureChunk,
-        chunk_ptr: usize,
-        e: ZiporaError,
-    ) -> Result<()> {
+    fn deallocate_corrupted(&self, chunk: SecureChunk, e: ZiporaError) -> Result<()> {
+        self.dealloc_count.fetch_add(1, Ordering::Relaxed);
         self.corruption_detected.fetch_add(1, Ordering::Relaxed);
-        let mut allocs = self
-            .active_allocations
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        if allocs
-            .get(&chunk_ptr)
-            .is_some_and(|&(orig_gen, _)| orig_gen == chunk.generation())
-        {
-            allocs.remove(&chunk_ptr);
-        }
-        drop(allocs);
         chunk.deallocate(self.config.zero_on_free);
         Err(e)
     }
 
     #[cold]
     #[inline(never)]
-    fn deallocate_double_free(&self, chunk: SecureChunk, msg: &'static str) -> Result<()> {
+    fn reject_invalid_free(&self, actual: u64, expected_gen: u64) -> Result<()> {
         self.double_free_detected.fetch_add(1, Ordering::Relaxed);
-        chunk.deallocate(self.config.zero_on_free);
-        Err(ZiporaError::invalid_data(msg))
+        if actual & CHUNK_LIVE_BIT == 0 {
+            Err(ZiporaError::invalid_data(
+                "Double-free detected: chunk is already free",
+            ))
+        } else {
+            Err(ZiporaError::invalid_data(format!(
+                "Stale-generation free detected: header_gen={}, handle_gen={}",
+                actual & GENERATION_MASK,
+                expected_gen
+            )))
+        }
     }
 
-    /// Internal deallocation with security validation
+    /// Internal deallocation with per-chunk atomic state validation
     fn deallocate_internal(&self, mut chunk: SecureChunk) -> Result<()> {
-        self.dealloc_count.fetch_add(1, Ordering::Relaxed);
-        let chunk_ptr = chunk.as_ptr() as usize;
-
-        // Validate chunk before deallocation
-        if let Err(e) = chunk.validate() {
-            return self.deallocate_corrupted(chunk, chunk_ptr, e);
-        }
-
-        // Check for double-free
-        let mut allocs = self
-            .active_allocations
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-
-        if let Some((original_generation, prev_time)) = allocs.remove(&chunk_ptr) {
-            if original_generation != chunk.generation() {
-                allocs.insert(chunk_ptr, (original_generation, prev_time));
-                drop(allocs);
-                return self
-                    .deallocate_double_free(chunk, "Double-free detected: generation mismatch");
+        match chunk.release_and_validate() {
+            Ok(()) => {}
+            Err(ReleaseError::StateMismatch { actual }) => {
+                // Rejected free: do NOT deallocate or re-cache the chunk (it is either
+                // already cached/stacked or owned by a newer live handle).
+                return self.reject_invalid_free(actual, chunk.generation());
             }
-        } else {
-            drop(allocs);
-            return self
-                .deallocate_double_free(chunk, "Double-free detected: pointer not allocated");
+            Err(ReleaseError::Corrupted(e)) => {
+                return self.deallocate_corrupted(chunk, e);
+            }
         }
-        drop(allocs);
+        self.dealloc_count.fetch_add(1, Ordering::Relaxed);
 
         // Zeroing used to live only in SecureChunk::deallocate, which this
         // path never reaches: a freed chunk goes straight to the thread-local
@@ -1475,22 +1591,22 @@ impl SecureMemoryPool {
         }
     }
 
-    /// Clear all chunks from the pool
+    /// Clear all pooled chunks reachable from this thread and the global stack
     pub fn clear(&self) -> Result<()> {
         // Clear global stack and deallocate chunks
         while let Some(chunk) = self.global_stack.pop() {
             chunk.deallocate(self.config.zero_on_free);
         }
 
-        // Note: We cannot safely clear thread-local caches from another thread
-        // due to RefCell not being Sync. Thread-local caches will be cleared
-        // when threads exit or when they access the cache and find it should be cleared.
-
-        // Clear allocation tracking
-        self.active_allocations
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        // Drain the calling thread's local cache. Other threads' local caches
+        // cannot be borrowed cross-thread (`RefCell` is `!Sync`) and are cleaned
+        // up when those threads exit or when the pool is dropped.
+        if let Some(local_cache) = self.local_caches.get() {
+            let mut cache = local_cache.borrow_mut();
+            for chunk in cache.chunks.drain(..) {
+                chunk.deallocate(self.config.zero_on_free);
+            }
+        }
 
         Ok(())
     }
@@ -1500,81 +1616,20 @@ impl SecureMemoryPool {
         &self.config
     }
 
-    /// Validate pool integrity
+    /// Validate pool configuration and free chunks cached on the calling thread.
+    ///
+    /// Live allocations validate themselves via per-chunk atomic state and
+    /// header/footer canaries on [`SecurePooledPtr::validate`] and deallocation.
     pub fn validate(&self) -> Result<()> {
-        // Check active allocations for corruption
-        for (&ptr_addr, &(generation, _time)) in self
-            .active_allocations
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-        {
-            // Read canary from the chunk header for validation
-            let data_ptr = ptr_addr as *mut u8;
-            let header_size = std::mem::size_of::<ChunkHeader>();
-            // SAFETY: data_ptr is from an active allocation where new() places ChunkHeader immediately preceding data_ptr at raw_ptr + (payload_offset - header_size)
-            let header_ptr = unsafe { data_ptr.sub(header_size) as *const ChunkHeader };
-            // SAFETY: header_ptr valid, aligned to ChunkHeader, from allocation
-            let header = unsafe { &*header_ptr };
-
-            // Validate header
-            if header.magic != CHUNK_HEADER_MAGIC {
-                self.corruption_detected.fetch_add(1, Ordering::Relaxed);
-                return Err(ZiporaError::invalid_data(format!(
-                    "Header corruption detected: magic={:#x}, expected={:#x}",
-                    header.magic, CHUNK_HEADER_MAGIC
-                )));
-            }
-
-            if header.generation != generation {
-                self.corruption_detected.fetch_add(1, Ordering::Relaxed);
-                return Err(ZiporaError::invalid_data(format!(
-                    "Generation mismatch: header={}, tracking={}",
-                    header.generation, generation
-                )));
-            }
-
-            if header.pool_id != self.pool_id {
-                self.corruption_detected.fetch_add(1, Ordering::Relaxed);
-                return Err(ZiporaError::invalid_data(format!(
-                    "Pool ID mismatch: header={}, pool={}",
-                    header.pool_id, self.pool_id
-                )));
-            }
-
-            // Validate footer
-            // SAFETY: data_ptr valid, padded chunk_size offset matches new()
-            let footer_ptr = unsafe {
-                data_ptr.add(padded_payload_size(self.config.chunk_size)) as *const ChunkFooter
-            };
-            // SAFETY: footer_ptr valid, aligned to ChunkFooter, within allocated region
-            let footer = unsafe { &*footer_ptr };
-
-            if footer.magic != CHUNK_FOOTER_MAGIC {
-                self.corruption_detected.fetch_add(1, Ordering::Relaxed);
-                return Err(ZiporaError::invalid_data(format!(
-                    "Footer corruption detected: magic={:#x}, expected={:#x}",
-                    footer.magic, CHUNK_FOOTER_MAGIC
-                )));
-            }
-
-            if footer.canary != header.canary {
-                self.corruption_detected.fetch_add(1, Ordering::Relaxed);
-                return Err(ZiporaError::invalid_data(format!(
-                    "Canary mismatch between header and footer: header={:#x}, footer={:#x}",
-                    header.canary, footer.canary
-                )));
-            }
-
-            if footer.generation != generation {
-                self.corruption_detected.fetch_add(1, Ordering::Relaxed);
-                return Err(ZiporaError::invalid_data(format!(
-                    "Footer generation mismatch: footer={}, tracking={}",
-                    footer.generation, generation
-                )));
+        let _ = chunk_layout(self.config.chunk_size, self.config.alignment)?;
+        if let Some(local_cache) = self.local_caches.get() {
+            for chunk in &local_cache.borrow().chunks {
+                if let Err(e) = chunk.validate_free() {
+                    self.corruption_detected.fetch_add(1, Ordering::Relaxed);
+                    return Err(e);
+                }
             }
         }
-
         Ok(())
     }
 }
@@ -2538,5 +2593,199 @@ mod tests {
         // `pool.validate()` must succeed without UAF on `victim`'s freed heap allocation.
         pool.validate().unwrap();
         survivor.validate().unwrap();
+    }
+
+    #[test]
+    fn test_v2_double_free_and_generation_still_detected() {
+        let pool = SecureMemoryPool::new(SecurePoolConfig::small_secure()).unwrap();
+        let forge = |c: &SecureChunk, generation: u64| SecureChunk {
+            ptr: c.ptr,
+            size: c.size,
+            gen_and_align_shift: (c.gen_and_align_shift & !GENERATION_MASK)
+                | (generation & GENERATION_MASK),
+            pool_id: c.pool_id,
+            canary: c.canary,
+        };
+
+        // 1. The same chunk freed twice.
+        let mut a = pool.allocate().unwrap();
+        let first = a.chunk.take().unwrap();
+        drop(a);
+        let second = forge(&first, first.generation());
+        pool.deallocate_internal(first).unwrap(); // accepted: now in this thread's cache
+        let err = pool.deallocate_internal(second).unwrap_err();
+        assert!(matches!(err, ZiporaError::InvalidData { .. }), "{err}");
+        assert_eq!(pool.stats().double_free_detected, 1);
+
+        // 2. A handle with a stale generation (also checks recycled chunk bumps generation).
+        let mut b = pool.allocate().unwrap();
+        let live = b.chunk.take().unwrap();
+        drop(b);
+        let stale = forge(&live, live.generation() - 1);
+        let err = pool.deallocate_internal(stale).unwrap_err();
+        assert!(matches!(err, ZiporaError::InvalidData { .. }), "{err}");
+        let s = pool.stats();
+        assert_eq!(s.double_free_detected + s.corruption_detected, 2);
+        // Rejected free left `live` intact and uncached; free it properly now.
+        pool.deallocate_internal(live).unwrap();
+    }
+
+    #[test]
+    fn test_v2_stale_handle_after_recycle_rejected_without_corrupting_live_chunk() {
+        let pool = SecureMemoryPool::new(SecurePoolConfig::small_secure()).unwrap();
+        let forge = |c: &SecureChunk, generation: u64| SecureChunk {
+            ptr: c.ptr,
+            size: c.size,
+            gen_and_align_shift: (c.gen_and_align_shift & !GENERATION_MASK)
+                | (generation & GENERATION_MASK),
+            pool_id: c.pool_id,
+            canary: c.canary,
+        };
+
+        let mut p1 = pool.allocate().unwrap();
+        let c1 = p1.chunk.take().unwrap();
+        drop(p1);
+        let stale_from_first_lease = forge(&c1, c1.generation());
+        let addr = c1.as_ptr();
+        pool.deallocate_internal(c1).unwrap();
+
+        // Recycle the same chunk from the thread-local cache; it must get a new generation.
+        let mut p2 = pool.allocate().unwrap();
+        assert_eq!(
+            p2.as_ptr(),
+            addr,
+            "chunk should be recycled from local cache"
+        );
+        assert_ne!(
+            p2.generation(),
+            stale_from_first_lease.generation(),
+            "recycled chunk must bump its generation"
+        );
+        p2.as_mut_slice().fill(0x5A);
+
+        // Attempting to free with the stale handle from lease #1 must fail without
+        // zeroing, freeing, or re-caching the active chunk owned by `p2`.
+        let err = pool
+            .deallocate_internal(stale_from_first_lease)
+            .unwrap_err();
+        assert!(matches!(err, ZiporaError::InvalidData { .. }), "{err}");
+        assert_eq!(pool.stats().double_free_detected, 1);
+        assert!(p2.as_slice().iter().all(|&b| b == 0x5A));
+        p2.validate().unwrap();
+        drop(p2);
+        pool.validate().unwrap();
+    }
+
+    #[test]
+    fn test_v2_concurrent_double_free_race_exactly_one_wins() {
+        use std::sync::Barrier;
+
+        let pool = SecureMemoryPool::new(SecurePoolConfig::small_secure()).unwrap();
+        let mut p = pool.allocate().unwrap();
+        let c1 = p.chunk.take().unwrap();
+        drop(p);
+        let c2 = SecureChunk {
+            ptr: c1.ptr,
+            size: c1.size,
+            gen_and_align_shift: c1.gen_and_align_shift,
+            pool_id: c1.pool_id,
+            canary: c1.canary,
+        };
+
+        let barrier = Barrier::new(2);
+        let (r1, r2) = std::thread::scope(|s| {
+            let p1 = pool.clone();
+            let b1 = &barrier;
+            let h1 = s.spawn(move || {
+                b1.wait();
+                p1.deallocate_internal(c1)
+            });
+            let p2 = pool.clone();
+            let b2 = &barrier;
+            let h2 = s.spawn(move || {
+                b2.wait();
+                p2.deallocate_internal(c2)
+            });
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+
+        let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+        let err_count = usize::from(matches!(r1, Err(ZiporaError::InvalidData { .. })))
+            + usize::from(matches!(r2, Err(ZiporaError::InvalidData { .. })));
+        assert_eq!(ok_count, 1, "exactly one thread must win the free CAS");
+        assert_eq!(err_count, 1, "the losing thread must get InvalidData");
+        let stats = pool.stats();
+        assert_eq!(stats.dealloc_count, 1);
+        assert_eq!(stats.double_free_detected, 1);
+        assert_eq!(stats.corruption_detected, 0);
+
+        // Pool remains healthy and usable after the rejected double-free.
+        let p_after = pool.allocate().unwrap();
+        p_after.validate().unwrap();
+        drop(p_after);
+    }
+
+    #[test]
+    fn test_v2_concurrent_alloc_free_no_lost_chunks() {
+        let iters = if cfg!(miri) { 20 } else { 2_000 };
+        let pool = SecureMemoryPool::new(SecurePoolConfig::small_secure()).unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let p = pool.clone();
+                s.spawn(move || {
+                    for _ in 0..iters {
+                        let v: Vec<_> = (0..8).map(|_| p.allocate().unwrap()).collect();
+                        drop(v);
+                    }
+                });
+            }
+        });
+        // `SecurePoolStats` has no live-count accessor: live = alloc_count - dealloc_count.
+        let s = pool.stats();
+        assert_eq!(s.alloc_count, 4 * iters as u64 * 8);
+        assert_eq!(s.dealloc_count, s.alloc_count);
+        assert_eq!(s.pool_hits + s.pool_misses, s.alloc_count);
+        assert_eq!(s.double_free_detected, 0);
+        assert_eq!(s.corruption_detected, 0);
+    }
+
+    #[test]
+    fn test_v2_clear_leaves_live_allocations_valid() {
+        let pool = SecureMemoryPool::new(SecurePoolConfig::small_secure()).unwrap();
+        let mut live = pool.allocate().unwrap();
+        live.as_mut_slice().fill(0x3C);
+
+        // Populate thread-local cache, then clear while `live` is still held.
+        let temp = pool.allocate().unwrap();
+        drop(temp);
+        pool.clear().unwrap();
+
+        // Live handle remains valid and drops cleanly without false double-free.
+        assert!(live.as_slice().iter().all(|&b| b == 0x3C));
+        live.validate().unwrap();
+        drop(live);
+
+        let s = pool.stats();
+        assert_eq!(s.alloc_count, 2);
+        assert_eq!(s.dealloc_count, 2);
+        assert_eq!(s.double_free_detected, 0);
+        assert_eq!(s.corruption_detected, 0);
+        pool.validate().unwrap();
+    }
+
+    #[test]
+    fn test_v2_generation_reuse_rollover_stays_nonzero_and_distinct() {
+        let pool = SecureMemoryPool::new(SecurePoolConfig::small_secure()).unwrap();
+        let at_limit = (1u64 << REUSE_BITS) | REUSE_MASK;
+        let rolled = pool.bump_recycled_generation(at_limit);
+        assert_ne!(rolled, at_limit);
+        assert_ne!(rolled, 0);
+        assert_eq!(rolled & !GENERATION_MASK, 0);
+        assert_eq!(rolled & REUSE_MASK, 1);
+
+        // Normal increment stays strictly within the same chunk sequence.
+        let next = pool.bump_recycled_generation(rolled);
+        assert_eq!(next, rolled + 1);
+        assert_eq!(next & !GENERATION_MASK, 0);
     }
 }
