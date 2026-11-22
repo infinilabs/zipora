@@ -449,9 +449,10 @@ struct ChunkHeader {
     magic: u64,
     size: usize,
     // Bit 63 (`CHUNK_LIVE_BIT`): 1 while handed out, 0 while free in a cache or stack.
-    // Bits 0..56 (`GENERATION_MASK`): 56-bit generation counter (never 0 while valid);
-    // a u32 counter can wrap under sustained allocation churn, letting a stale pointer's
-    // generation collide with a live chunk's.
+    // Bits 0..56 (`GENERATION_MASK`): 56-bit generation tag split into a 40-bit pool-assigned
+    // chunk sequence (`CHUNK_SEQ_MASK`, bits 16..56) and a 16-bit per-chunk reuse counter
+    // (`REUSE_MASK`, bits 0..16, `1..=REUSE_MASK`; never 0 while valid), so a chunk sequence
+    // does not wrap until 2^40 chunk creations or reuse-counter rollovers (~1.1 trillion).
     state_gen: AtomicU64,
     allocation_time: u64,
     pool_id: u32,
@@ -472,15 +473,20 @@ const MIN_CHUNK_ALIGN: usize = 8;
 const GENERATION_MASK: u64 = (1u64 << 56) - 1;
 /// Bit 63 in `ChunkHeader::state_gen`: set while handed out, clear while cached/free.
 const CHUNK_LIVE_BIT: u64 = 1u64 << 63;
-/// Split the 56-bit generation into a 28-bit pool-assigned chunk sequence and a 28-bit
+/// Split the 56-bit generation into a 40-bit pool-assigned chunk sequence and a 16-bit
 /// per-chunk reuse counter (`1..=REUSE_MASK`) so recycling bumps generation locally without
-/// contending on `SecureMemoryPool::next_generation` until 2^28 - 1 reuses of one chunk.
-const REUSE_BITS: u32 = 28;
+/// contending on `SecureMemoryPool::next_generation` until 2^16 - 1 reuses of one chunk,
+/// while keeping the sequence width >= 40 bits against wraparound across chunk creations.
+const REUSE_BITS: u32 = 16;
+const CHUNK_SEQ_BITS: u32 = 56 - REUSE_BITS;
 const REUSE_MASK: u64 = (1u64 << REUSE_BITS) - 1;
-const CHUNK_SEQ_MASK: u64 = (1u64 << (56 - REUSE_BITS)) - 1;
+const CHUNK_SEQ_MASK: u64 = (1u64 << CHUNK_SEQ_BITS) - 1;
 
 const _: () = assert!(
-    (CHUNK_LIVE_BIT & GENERATION_MASK) == 0
+    CHUNK_SEQ_BITS >= 40
+        && CHUNK_SEQ_BITS + REUSE_BITS == 56
+        && ((CHUNK_SEQ_MASK << REUSE_BITS) | REUSE_MASK) == GENERATION_MASK
+        && (CHUNK_LIVE_BIT & GENERATION_MASK) == 0
         && std::mem::size_of::<ChunkHeader>().is_multiple_of(MIN_CHUNK_ALIGN)
         && std::mem::align_of::<ChunkHeader>() <= MIN_CHUNK_ALIGN
         && std::mem::align_of::<ChunkFooter>() <= MIN_CHUNK_ALIGN
@@ -2573,7 +2579,7 @@ mod tests {
     }
 
     #[test]
-    fn test_s4_corrupted_chunk_removed_from_active_allocations_before_dealloc() {
+    fn test_s4_corrupted_chunk_deallocated_and_pool_stays_valid() {
         let pool = SecureMemoryPool::new(SecurePoolConfig::new(128, 8, 32)).unwrap();
         let victim = pool.allocate().unwrap();
         let survivor = pool.allocate().unwrap();
@@ -2787,5 +2793,71 @@ mod tests {
         let next = pool.bump_recycled_generation(rolled);
         assert_eq!(next, rolled + 1);
         assert_eq!(next & !GENERATION_MASK, 0);
+    }
+
+    #[test]
+    fn test_t33_r1_generation_widths_and_no_28bit_wrap() {
+        // Pin generation bit layout: >= 40-bit chunk sequence + remaining reuse counter = 56 bits.
+        const {
+            assert!(CHUNK_SEQ_BITS >= 40);
+            assert!(CHUNK_SEQ_BITS + REUSE_BITS == 56);
+            assert!(CHUNK_SEQ_MASK == (1u64 << CHUNK_SEQ_BITS) - 1);
+            assert!(REUSE_MASK == (1u64 << REUSE_BITS) - 1);
+            assert!(((CHUNK_SEQ_MASK << REUSE_BITS) | REUSE_MASK) == GENERATION_MASK);
+            assert!((CHUNK_LIVE_BIT & GENERATION_MASK) == 0);
+        }
+
+        // Regression for T33-R1: advancing `next_generation` by 2^28 must not collide with
+        // an earlier chunk's sequence, so a stale handle carrying the prior generation fails
+        // the CAS cleanly without touching or freeing the new live chunk.
+        let pool = SecureMemoryPool::new(SecurePoolConfig::small_secure()).unwrap();
+        let mut a = pool.allocate().unwrap();
+        let x = a.chunk.take().unwrap();
+        drop(a);
+        let old_gen = x.generation();
+        let old_canary = x.canary;
+        let seq = (old_gen >> REUSE_BITS) & CHUNK_SEQ_MASK;
+        pool.deallocate_internal(x).unwrap();
+        pool.clear().unwrap();
+
+        pool.next_generation
+            .store((1u64 << 28) + seq, Ordering::Relaxed);
+
+        let mut y = pool.allocate().unwrap();
+        assert_ne!(
+            y.generation(),
+            old_gen,
+            "generation must not repeat after 2^28 chunk creations"
+        );
+        assert_eq!(
+            (y.generation() >> REUSE_BITS) & CHUNK_SEQ_MASK,
+            (1u64 << 28) + seq
+        );
+
+        y.as_mut_slice().fill(0xA5);
+        // Forge a stale handle against `y`'s live provenance carrying `old_gen` and `old_canary`
+        // (models a reused OS address without invoking dangling-provenance UB under Miri).
+        let y_chunk = y.chunk.as_ref().unwrap();
+        let stale = SecureChunk {
+            ptr: y_chunk.ptr,
+            size: y_chunk.size,
+            gen_and_align_shift: (y_chunk.gen_and_align_shift & !GENERATION_MASK)
+                | (old_gen & GENERATION_MASK),
+            pool_id: y_chunk.pool_id,
+            canary: old_canary,
+        };
+
+        let dealloc_before = pool.stats().dealloc_count;
+        let err = pool.deallocate_internal(stale).unwrap_err();
+        assert!(matches!(err, ZiporaError::InvalidData { .. }), "{err}");
+        let st = pool.stats();
+        assert_eq!(st.dealloc_count, dealloc_before);
+        assert_eq!(st.corruption_detected, 0);
+        assert_eq!(st.double_free_detected, 1);
+
+        // Live chunk `y` must remain completely intact and droppable.
+        assert!(y.as_slice().iter().all(|&b| b == 0xA5));
+        y.validate().unwrap();
+        drop(y);
     }
 }
