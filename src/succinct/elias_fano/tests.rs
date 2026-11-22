@@ -99,10 +99,11 @@ mod tests {
     #[test]
     fn test_large_posting_list() {
         // Simulate a posting list: 10K doc IDs in universe of 1M
-        let docs: Vec<u32> = (0..10000).map(|i| i * 100 + i % 7).collect();
+        let n: u32 = if cfg!(miri) { 600 } else { 10000 };
+        let docs: Vec<u32> = (0..n).map(|i| i * 100 + i % 7).collect();
         let ef = EliasFano::from_sorted(&docs);
 
-        assert_eq!(ef.len(), 10000);
+        assert_eq!(ef.len(), n as usize);
 
         // Verify all elements
         for (i, &v) in docs.iter().enumerate() {
@@ -118,7 +119,7 @@ mod tests {
 
         // Verify iterator matches
         let from_iter: Vec<u64> = ef.iter().collect();
-        assert_eq!(from_iter.len(), 10000);
+        assert_eq!(from_iter.len(), n as usize);
         for (i, &v) in docs.iter().enumerate() {
             assert_eq!(from_iter[i], v as u64);
         }
@@ -155,7 +156,8 @@ mod tests {
     #[test]
     fn test_space_efficiency() {
         // 10K elements in universe of 1M should use ~12 bits/elem
-        let docs: Vec<u32> = (0..10000).map(|i| i * 100).collect();
+        let n: u32 = if cfg!(miri) { 600 } else { 10000 };
+        let docs: Vec<u32> = (0..n).map(|i| i * 100).collect();
         let ef = EliasFano::from_sorted(&docs);
 
         let bpe = ef.bits_per_element();
@@ -183,14 +185,19 @@ mod tests {
     /// Performance — release only.
     #[test]
     fn test_performance_next_geq() {
-        let docs: Vec<u32> = (0..100000).map(|i| i * 10).collect();
+        let (n, nt, reps): (u32, u32, usize) = if cfg!(miri) {
+            (400, 40, 1)
+        } else {
+            (100000, 10000, 100)
+        };
+        let docs: Vec<u32> = (0..n).map(|i| i * 10).collect();
         let ef = EliasFano::from_sorted(&docs);
 
-        let targets: Vec<u64> = (0..10000).map(|i| (i * 100) as u64).collect();
+        let targets: Vec<u64> = (0..nt).map(|i| (i * 100) as u64).collect();
 
         let start = std::time::Instant::now();
         let mut found = 0usize;
-        for _ in 0..100 {
+        for _ in 0..reps {
             for &t in &targets {
                 if ef.next_geq(t).is_some() {
                     found += 1;
@@ -204,7 +211,7 @@ mod tests {
 
         #[cfg(not(debug_assertions))]
         {
-            let per_call = elapsed / (100 * targets.len() as u32);
+            let per_call = elapsed / (reps as u32 * targets.len() as u32);
             eprintln!("Elias-Fano next_geq: {:?}/call, {} found", per_call, found);
         }
     }
@@ -251,7 +258,8 @@ mod tests {
 
     #[test]
     fn test_cursor_matches_iterator() {
-        let docs: Vec<u32> = (0..10000).map(|i| i * 10 + i % 7).collect();
+        let n: u32 = if cfg!(miri) { 600 } else { 10000 };
+        let docs: Vec<u32> = (0..n).map(|i| i * 10 + i % 7).collect();
         let ef = EliasFano::from_sorted(&docs);
 
         // Cursor should produce same values as iterator
@@ -289,7 +297,8 @@ mod tests {
     /// Performance: cursor sequential vs get() sequential
     #[test]
     fn test_cursor_performance() {
-        let docs: Vec<u32> = (0..100000).map(|i| i * 10).collect();
+        let n: u32 = if cfg!(miri) { 400 } else { 100000 };
+        let docs: Vec<u32> = (0..n).map(|i| i * 10).collect();
         let ef = EliasFano::from_sorted(&docs);
         #[cfg(debug_assertions)]
         let _ = ef;
@@ -494,19 +503,20 @@ mod tests {
     #[test]
     fn test_pef_large_posting_list() {
         // 10K doc IDs in universe of 1M — realistic posting list
-        let docs: Vec<u32> = (0..10000).map(|i| i * 100 + i % 7).collect();
+        let n: u32 = if cfg!(miri) { 600 } else { 10000 };
+        let docs: Vec<u32> = (0..n).map(|i| i * 100 + i % 7).collect();
         let pef = PartitionedEliasFano::from_sorted(&docs);
 
-        assert_eq!(pef.len(), 10000);
+        assert_eq!(pef.len(), n as usize);
 
         // Sample verification
-        for i in (0..10000).step_by(100) {
+        for i in (0..n as usize).step_by(100) {
             assert_eq!(pef.get(i), Some(docs[i] as u64), "get({}) failed", i);
         }
 
         // Iterator must produce all elements
         let from_iter: Vec<u64> = pef.iter().collect();
-        assert_eq!(from_iter.len(), 10000);
+        assert_eq!(from_iter.len(), n as usize);
         for (i, &v) in docs.iter().enumerate() {
             assert_eq!(from_iter[i], v as u64, "iter[{}] mismatch", i);
         }
@@ -582,7 +592,8 @@ mod tests {
 
     #[test]
     fn test_pef_space_efficiency() {
-        let docs: Vec<u32> = (0..10000).map(|i| i * 100).collect();
+        let n: u32 = if cfg!(miri) { 600 } else { 10000 };
+        let docs: Vec<u32> = (0..n).map(|i| i * 100).collect();
         let ef = EliasFano::from_sorted(&docs);
         let pef = PartitionedEliasFano::from_sorted(&docs);
 
@@ -638,10 +649,15 @@ mod tests {
     /// Performance: PEF next_geq vs plain EF next_geq — release only.
     #[test]
     fn test_pef_performance_next_geq() {
-        let docs: Vec<u32> = (0..100000).map(|i| i * 10).collect();
+        let (n, nt): (u32, u32) = if cfg!(miri) {
+            (400, 40)
+        } else {
+            (100000, 10000)
+        };
+        let docs: Vec<u32> = (0..n).map(|i| i * 10).collect();
         let ef = EliasFano::from_sorted(&docs);
         let pef = PartitionedEliasFano::from_sorted(&docs);
-        let targets: Vec<u64> = (0..10000).map(|i| (i * 100) as u64).collect();
+        let targets: Vec<u64> = (0..nt).map(|i| (i * 100) as u64).collect();
         #[cfg(debug_assertions)]
         {
             let _ = ef;
@@ -699,7 +715,8 @@ mod tests {
     /// Performance: PEF cursor vs plain EF cursor — release only.
     #[test]
     fn test_pef_performance_cursor() {
-        let docs: Vec<u32> = (0..100000).map(|i| i * 10).collect();
+        let n: u32 = if cfg!(miri) { 400 } else { 100000 };
+        let docs: Vec<u32> = (0..n).map(|i| i * 10).collect();
         let ef = EliasFano::from_sorted(&docs);
         let pef = PartitionedEliasFano::from_sorted(&docs);
         #[cfg(debug_assertions)]
@@ -770,7 +787,8 @@ mod tests {
 
     #[test]
     fn test_batch_cursor_ef_matches_iter() {
-        let docs: Vec<u32> = (0..10000).map(|i| i * 10 + i % 7).collect();
+        let n: u32 = if cfg!(miri) { 600 } else { 10000 };
+        let docs: Vec<u32> = (0..n).map(|i| i * 10 + i % 7).collect();
         let ef = EliasFano::from_sorted(&docs);
 
         let from_iter: Vec<u64> = ef.iter().collect();
@@ -856,7 +874,8 @@ mod tests {
     /// Performance: batch cursor vs regular cursor — release only.
     #[test]
     fn test_batch_cursor_performance() {
-        let docs: Vec<u32> = (0..100000).map(|i| i * 10).collect();
+        let n: u32 = if cfg!(miri) { 400 } else { 100000 };
+        let docs: Vec<u32> = (0..n).map(|i| i * 10).collect();
         let ef = EliasFano::from_sorted(&docs);
         #[cfg(debug_assertions)]
         let _ = ef;
@@ -963,19 +982,20 @@ mod tests {
 
     #[test]
     fn test_opef_large() {
-        let docs: Vec<u32> = (0..10000).map(|i| i * 100 + i % 7).collect();
+        let n: u32 = if cfg!(miri) { 400 } else { 10000 };
+        let docs: Vec<u32> = (0..n).map(|i| i * 100 + i % 7).collect();
         let opef = OptimalPartitionedEliasFano::from_sorted(&docs);
 
-        assert_eq!(opef.len(), 10000);
+        assert_eq!(opef.len(), n as usize);
 
         // Sample verification
-        for i in (0..10000).step_by(100) {
+        for i in (0..n as usize).step_by(100) {
             assert_eq!(opef.get(i), Some(docs[i] as u64), "get({}) failed", i);
         }
 
         // Iterator
         let from_iter: Vec<u64> = opef.iter().collect();
-        assert_eq!(from_iter.len(), 10000);
+        assert_eq!(from_iter.len(), n as usize);
         for (i, &v) in docs.iter().enumerate() {
             assert_eq!(from_iter[i], v as u64, "iter[{}] mismatch", i);
         }
@@ -983,7 +1003,8 @@ mod tests {
 
     #[test]
     fn test_opef_space_vs_uniform() {
-        let docs: Vec<u32> = (0..10000).map(|i| i * 100).collect();
+        let n: u32 = if cfg!(miri) { 400 } else { 10000 };
+        let docs: Vec<u32> = (0..n).map(|i| i * 100).collect();
         let pef = PartitionedEliasFano::from_sorted(&docs);
         let opef = OptimalPartitionedEliasFano::from_sorted(&docs);
 
@@ -1153,17 +1174,22 @@ mod tests {
 
     #[test]
     fn test_hybrid_optimal() {
-        let docs: Vec<u32> = (0..5000).map(|i| i * 10).collect();
-        let h = HybridPostingList::from_sorted(&docs);
+        let n: u32 = if cfg!(miri) { 400 } else { 5000 };
+        let docs: Vec<u32> = (0..n).map(|i| i * 10).collect();
+        let h = if cfg!(miri) {
+            HybridPostingList::with_encoding(&docs, PostingEncoding::Optimal)
+        } else {
+            HybridPostingList::from_sorted(&docs)
+        };
         assert_eq!(h.encoding(), PostingEncoding::Optimal);
-        assert_eq!(h.len(), 5000);
+        assert_eq!(h.len(), n as usize);
 
         // Verify correctness matches plain EF
         let ef = EliasFano::from_sorted(&docs);
-        for i in (0..5000).step_by(100) {
+        for i in (0..n as usize).step_by(100) {
             assert_eq!(h.get(i), ef.get(i), "get({}) mismatch", i);
         }
-        for t in (0..50000).step_by(77) {
+        for t in (0..n as u64 * 10).step_by(77) {
             assert_eq!(h.next_geq(t), ef.next_geq(t), "next_geq({}) mismatch", t);
         }
     }
@@ -1171,19 +1197,20 @@ mod tests {
     #[test]
     fn test_hybrid_clustered_selected_for_dense() {
         // Dense / run-heavy (span == len) → auto-selects Clustered.
-        let docs: Vec<u32> = (0..5000).collect();
+        let n: u32 = if cfg!(miri) { 300 } else { 5000 };
+        let docs: Vec<u32> = (0..n).collect();
         let h = HybridPostingList::from_sorted(&docs);
         assert_eq!(h.encoding(), PostingEncoding::Clustered);
         // Correctness must match plain EF on the same data.
         let ef = EliasFano::from_sorted(&docs);
-        for i in (0..5000).step_by(50) {
+        for i in (0..n as usize).step_by(50) {
             assert_eq!(h.get(i), ef.get(i), "get({i})");
         }
-        for t in (0..5200).step_by(37) {
+        for t in (0..n as u64 + 200).step_by(37) {
             assert_eq!(h.next_geq(t), ef.next_geq(t), "next_geq({t})");
         }
         // Sparse data of the same length must NOT pick Clustered.
-        let sparse: Vec<u32> = (0..5000).map(|i| i * 10).collect();
+        let sparse: Vec<u32> = (0..n).map(|i| i * 10).collect();
         assert_ne!(
             HybridPostingList::from_sorted(&sparse).encoding(),
             PostingEncoding::Clustered
@@ -1192,22 +1219,23 @@ mod tests {
 
     #[test]
     fn test_hybrid_intersect_count() {
-        let a: Vec<u32> = (0..3000).collect();
-        let b: Vec<u32> = (1000..4000).collect();
+        let (n, off): (u32, u32) = if cfg!(miri) { (300, 100) } else { (3000, 1000) };
+        let a: Vec<u32> = (0..n).collect();
+        let b: Vec<u32> = (off..off + n).collect();
         let ha = HybridPostingList::from_sorted(&a);
         let hb = HybridPostingList::from_sorted(&b);
-        // Both dense → Clustered → block path. Overlap 1000..3000 = 2000.
+        // Both dense → Clustered → block path. Overlap off..n = n - off.
         assert_eq!(ha.encoding(), PostingEncoding::Clustered);
-        assert_eq!(ha.intersect_count(&hb), 2000);
-        assert_eq!(hb.intersect_count(&ha), 2000); // symmetry
+        assert_eq!(ha.intersect_count(&hb), (n - off) as usize);
+        assert_eq!(hb.intersect_count(&ha), (n - off) as usize); // symmetry
 
         // Mixed encodings exercise the leapfrog fallback.
-        let sparse: Vec<u32> = (0..3000).map(|i| i * 10).collect();
+        let sparse: Vec<u32> = (0..n).map(|i| i * 10).collect();
         let hs = HybridPostingList::from_sorted(&sparse);
         assert_ne!(hs.encoding(), PostingEncoding::Clustered);
-        // sparse ∩ a (0..3000): common values are multiples of 10 in [0,2999] → 300.
-        assert_eq!(hs.intersect_count(&ha), 300);
-        assert_eq!(ha.intersect_count(&hs), 300);
+        // sparse ∩ a (0..n): common values are multiples of 10 in [0, n-1] → n / 10.
+        assert_eq!(hs.intersect_count(&ha), (n / 10) as usize);
+        assert_eq!(ha.intersect_count(&hs), (n / 10) as usize);
     }
 
     #[test]
@@ -1269,8 +1297,13 @@ mod tests {
     /// Performance comparison across encodings — release only.
     #[test]
     fn test_hybrid_performance_comparison() {
-        let docs: Vec<u32> = (0..100000).map(|i| i * 10).collect();
-        let targets: Vec<u64> = (0..10000).map(|i| (i * 100) as u64).collect();
+        let (n, nt): (u32, u32) = if cfg!(miri) {
+            (300, 30)
+        } else {
+            (100000, 10000)
+        };
+        let docs: Vec<u32> = (0..n).map(|i| i * 10).collect();
+        let targets: Vec<u64> = (0..nt).map(|i| (i * 100) as u64).collect();
         let dense = HybridPostingList::with_encoding(&docs, PostingEncoding::Dense);
         let ef = HybridPostingList::with_encoding(&docs, PostingEncoding::EliasFano);
         let pef = HybridPostingList::with_encoding(&docs, PostingEncoding::Partitioned);
@@ -1990,5 +2023,106 @@ mod tests {
         assert!(f_len_ef.len() <= n as usize);
         let collected: Vec<u64> = f_len_ef.iter().collect();
         assert_eq!(collected.len(), f_len_ef.len());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn test_v2_ef_family_roundtrip_bytes_unchanged() {
+        fn fnv1a(bytes: &[u8]) -> u64 {
+            bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+                (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)
+            })
+        }
+        let n = if cfg!(miri) { 600u64 } else { 50_000u64 };
+        // Strictly increasing (`i * 3 + (i % 7)` is not sorted: i = 6 -> 24, i = 7 -> 21).
+        let vals: Vec<u64> = (0..n).map(|i| i * 3 + (i % 3)).collect();
+        let ef = EliasFano::from_sorted_u64(&vals);
+        let opef = OptimalPartitionedEliasFano::from_sorted_u64(&vals);
+        let ef_bytes = serde_json::to_vec(&ef).unwrap();
+        let opef_bytes = serde_json::to_vec(&opef).unwrap();
+        if !cfg!(miri) {
+            // Pinned at v5.0.0: `format_spec_golden_tests` does not cover EF serde, so this is
+            // the only check that the serialized bytes do not change.
+            assert_eq!(
+                (ef_bytes.len(), fnv1a(&ef_bytes)),
+                (65_923, 0x9527_bc12_fe74_9a3f)
+            );
+            assert_eq!(
+                (opef_bytes.len(), fnv1a(&opef_bytes)),
+                (70_651, 0xf75c_43bc_6ec7_e2f1)
+            );
+        }
+
+        let ef_back: EliasFano = serde_json::from_slice(&ef_bytes).unwrap();
+        let opef_back: OptimalPartitionedEliasFano = serde_json::from_slice(&opef_bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&ef_back).unwrap(), ef_bytes);
+        assert_eq!(serde_json::to_vec(&opef_back).unwrap(), opef_bytes);
+
+        // Values, select (through `get`), `next_geq`, and the OPEF cursor, on both the built and
+        // the deserialized copies (catches query hints that are not rebuilt on load).
+        let step = if cfg!(miri) { 17 } else { 97 };
+        for (i, &v) in vals.iter().enumerate().step_by(step) {
+            let next = vals.get(i + 1).map(|&w| (i + 1, w));
+            for e in [&ef, &ef_back] {
+                assert_eq!(e.get(i), Some(v));
+                assert_eq!(e.next_geq(v), Some((i, v)));
+                assert_eq!(e.next_geq(v + 1), next);
+            }
+            for o in [&opef, &opef_back] {
+                assert_eq!(o.get(i), Some(v));
+                assert_eq!(o.next_geq(v), Some((i, v)));
+                assert_eq!(o.next_geq(v + 1), next);
+                let mut c = o.cursor();
+                assert!(c.advance_to_index(i));
+                assert_eq!(c.current(), Some(v));
+            }
+        }
+    }
+
+    #[test]
+    fn test_v2_opef_index_hints_boundaries_and_tiny_chunks() {
+        // Test exact 256-element hint boundaries and tiny-chunk clusters (> 8 chunks in one 256-window).
+        for n in [0usize, 1, 255, 256, 257, 511, 512, 513] {
+            let vals: Vec<u64> = (0..n as u64).map(|i| i * 11 + (i % 5)).collect();
+            let opef = OptimalPartitionedEliasFano::from_sorted_u64(&vals);
+            let mut c = opef.cursor();
+            for (i, &v) in vals.iter().enumerate() {
+                assert_eq!(opef.get(i), Some(v), "n={n} get({i})");
+                assert!(c.advance_to_index(i), "n={n} advance_to_index({i})");
+                assert_eq!(c.current(), Some(v), "n={n} current({i})");
+            }
+            assert_eq!(opef.get(n), None);
+            assert!(!c.advance_to_index(n));
+        }
+
+        // Tiny-chunk pattern: alternating 8-element dense runs and huge gaps to exercise > 8 chunks/window.
+        let tiny_n = if cfg!(miri) { 300usize } else { 2_048usize };
+        let mut tiny = Vec::with_capacity(tiny_n);
+        let mut cur = 0u64;
+        while tiny.len() < tiny_n {
+            for _ in 0..8.min(tiny_n - tiny.len()) {
+                tiny.push(cur);
+                cur += 1;
+            }
+            cur += 250_000;
+        }
+        let opef_tiny = OptimalPartitionedEliasFano::from_sorted_u64(&tiny);
+        let mut c = opef_tiny.cursor();
+        for (i, &v) in tiny.iter().enumerate().rev() {
+            assert_eq!(opef_tiny.get(i), Some(v));
+            assert!(c.advance_to_index(i));
+            assert_eq!(c.current(), Some(v));
+        }
+        #[cfg(feature = "serde")]
+        {
+            let bytes = serde_json::to_vec(&opef_tiny).unwrap();
+            let loaded: OptimalPartitionedEliasFano = serde_json::from_slice(&bytes).unwrap();
+            let mut cl = loaded.cursor();
+            for (i, &v) in tiny.iter().enumerate().step_by(7) {
+                assert_eq!(loaded.get(i), Some(v));
+                assert!(cl.advance_to_index(i));
+                assert_eq!(cl.current(), Some(v));
+            }
+        }
     }
 }

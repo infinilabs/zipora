@@ -383,6 +383,7 @@ impl PartitionedEliasFano {
     }
 
     /// Get the i-th element. O(1) via chunk index arithmetic.
+    #[inline]
     pub fn get(&self, index: usize) -> Option<u64> {
         if index >= self.len {
             return None;
@@ -515,19 +516,24 @@ impl PartitionedEliasFano {
                 high_len_bits: 0,
             };
         };
-        let low_start = (m.low_offset as usize).min(self.all_low_bits.len());
+        let low_start = m.low_offset as usize;
         // +1 for branchless u128 extraction (padding word at end ensures safety)
-        let low_end = low_start
-            .saturating_add(m.low_words as usize)
-            .saturating_add(1)
-            .min(self.all_low_bits.len());
-        let high_start = (m.high_offset as usize).min(self.all_high_bits.len());
-        let high_end = high_start
-            .saturating_add(m.high_words as usize)
-            .min(self.all_high_bits.len());
+        let low_end = low_start + m.low_words as usize + 1;
+        let high_start = m.high_offset as usize;
+        let high_end = high_start + m.high_words as usize;
+        debug_assert!(low_end <= self.all_low_bits.len() && high_end <= self.all_high_bits.len());
+        // SAFETY: Both `from_sorted_impl` (including the trailing padding word) and
+        // `TryFrom<RawPartitionedEliasFano>` enforce `low_offset + low_words + 1 <= all_low_bits.len()`
+        // and `high_offset + high_words <= all_high_bits.len()` for every metadata entry.
+        let (low_bits, high_bits) = unsafe {
+            (
+                self.all_low_bits.get_unchecked(low_start..low_end),
+                self.all_high_bits.get_unchecked(high_start..high_end),
+            )
+        };
         ChunkView {
-            low_bits: &self.all_low_bits[low_start..low_end],
-            high_bits: &self.all_high_bits[high_start..high_end],
+            low_bits,
+            high_bits,
             low_bit_width: (m.low_bit_width as u32).min(63),
             count: m.count as usize,
             min_value: m.min_value,

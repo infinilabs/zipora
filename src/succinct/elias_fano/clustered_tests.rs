@@ -148,15 +148,25 @@ fn exactly_chunk_boundary() {
 
 #[test]
 fn sparse_random() {
-    for seed in [1u64, 2, 12345, 0xDEAD_BEEF] {
-        assert_matches_oracle(&gen_sparse(1000, seed));
+    let (seeds, n): (&[u64], usize) = if cfg!(miri) {
+        (&[1, 2], 150)
+    } else {
+        (&[1, 2, 12345, 0xDEAD_BEEF], 1000)
+    };
+    for &seed in seeds {
+        assert_matches_oracle(&gen_sparse(n, seed));
     }
 }
 
 #[test]
 fn clustered_random() {
-    for seed in [1u64, 7, 99, 0xCAFE] {
-        assert_matches_oracle(&gen_clustered(2000, seed));
+    let (seeds, n): (&[u64], usize) = if cfg!(miri) {
+        (&[1, 7], 200)
+    } else {
+        (&[1, 7, 99, 0xCAFE], 2000)
+    };
+    for &seed in seeds {
+        assert_matches_oracle(&gen_clustered(n, seed));
     }
 }
 
@@ -243,12 +253,17 @@ fn intersect_dense_run_paths() {
 
 #[test]
 fn intersect_mixed_and_random() {
-    for seed in [3u64, 17, 0xBEEF] {
-        let a = gen_clustered(1500, seed);
-        let b = gen_clustered(1500, seed ^ 0xFF);
+    let (seeds, cn, sn): (&[u64], usize, usize) = if cfg!(miri) {
+        (&[3], 250, 150)
+    } else {
+        (&[3, 17, 0xBEEF], 1500, 800)
+    };
+    for &seed in seeds {
+        let a = gen_clustered(cn, seed);
+        let b = gen_clustered(cn, seed ^ 0xFF);
         assert_intersect_matches(&a, &b);
-        let s = gen_sparse(800, seed);
-        let d: Vec<u64> = (100..900).map(|i| i * 2).collect();
+        let s = gen_sparse(sn, seed);
+        let d: Vec<u64> = (100..100 + sn as u64).map(|i| i * 2).collect();
         assert_intersect_matches(&s, &d);
     }
 }
@@ -267,7 +282,8 @@ fn space_beats_opef_on_dense() {
     // be no worse than OPEF (the strongest existing encoder) and far below the
     // 8 bytes/elem of a raw array. The exact margin is reported by the benchmark.
     use super::super::optimal::OptimalPartitionedEliasFano;
-    let v: Vec<u64> = (0..10_000).collect();
+    let n = if cfg!(miri) { 2_048u64 } else { 10_000u64 };
+    let v: Vec<u64> = (0..n).collect();
     let cef = ClusteredEliasFano::from_sorted_u64(&v);
     let opef = OptimalPartitionedEliasFano::from_sorted_u64(&v);
     assert!(

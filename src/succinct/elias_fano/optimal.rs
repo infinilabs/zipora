@@ -2,6 +2,8 @@ const BATCH_SIZE: usize = 8;
 const CHUNK_OVERHEAD_BITS: usize = 192;
 const MAX_CHUNK_SIZE: usize = 512;
 const MIN_CHUNK_SIZE: usize = 1;
+/// Index hint stride: one `u32` chunk hint per 256 elements (0.125 bits/elem).
+const INDEX_HINT_SHIFT: u32 = 8;
 use crate::algorithms::bit_ops::select_in_word;
 
 use super::chunk::{
@@ -40,6 +42,10 @@ pub struct OptimalPartitionedEliasFano {
     chunk_upper_bounds: Vec<u64>,
     len: usize,
     universe: u64,
+    /// Chunk index containing element `q * 256`, for every `q` in `0..len.div_ceil(256)`.
+    /// Skipped on serialization and rebuilt in `TryFrom<RawOptimalPartitionedEliasFano>`.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    index_hints: Box<[u32]>,
 }
 
 #[cfg(feature = "serde")]
@@ -74,6 +80,7 @@ impl TryFrom<RawOptimalPartitionedEliasFano> for OptimalPartitionedEliasFano {
                 chunk_upper_bounds: raw.chunk_upper_bounds,
                 len: 0,
                 universe: raw.universe,
+                index_hints: Box::new([]),
             });
         }
 
@@ -82,6 +89,9 @@ impl TryFrom<RawOptimalPartitionedEliasFano> for OptimalPartitionedEliasFano {
             || raw.chunk_upper_bounds.len() != raw.meta.len()
         {
             return Err("OptimalPartitionedEliasFano: metadata length mismatch");
+        }
+        if raw.meta.len() > u32::MAX as usize {
+            return Err("OptimalPartitionedEliasFano: too many chunks");
         }
 
         let mut cum_len = 0usize;
@@ -128,6 +138,7 @@ impl TryFrom<RawOptimalPartitionedEliasFano> for OptimalPartitionedEliasFano {
             return Err("OptimalPartitionedEliasFano: universe mismatch");
         }
 
+        let index_hints = Self::build_index_hints(&raw.chunk_starts, raw.len);
         Ok(Self {
             all_low_bits: raw.all_low_bits,
             all_high_bits: raw.all_high_bits,
@@ -136,11 +147,35 @@ impl TryFrom<RawOptimalPartitionedEliasFano> for OptimalPartitionedEliasFano {
             chunk_upper_bounds: raw.chunk_upper_bounds,
             len: raw.len,
             universe: raw.universe,
+            index_hints,
         })
     }
 }
 
 impl OptimalPartitionedEliasFano {
+    /// Build `index_hints[q]` = chunk index containing element `q * 256`.
+    fn build_index_hints(chunk_starts: &[usize], len: usize) -> Box<[u32]> {
+        if len == 0 || chunk_starts.is_empty() {
+            return Box::new([]);
+        }
+        assert!(
+            chunk_starts.len() <= u32::MAX as usize,
+            "OptimalPartitionedEliasFano: chunk count exceeds u32::MAX"
+        );
+        let num_hints = len.div_ceil(1usize << INDEX_HINT_SHIFT);
+        let mut hints = Vec::with_capacity(num_hints);
+        let mut chunk_idx = 0usize;
+        let last_chunk = chunk_starts.len() - 1;
+        for q in 0..num_hints {
+            let target = q << INDEX_HINT_SHIFT;
+            while chunk_idx < last_chunk && chunk_starts[chunk_idx + 1] <= target {
+                chunk_idx += 1;
+            }
+            hints.push(chunk_idx as u32);
+        }
+        hints.into_boxed_slice()
+    }
+
     /// Build from a sorted slice of u32 values.
     pub fn from_sorted(values: &[u32]) -> Self {
         if values.is_empty() {
@@ -152,6 +187,7 @@ impl OptimalPartitionedEliasFano {
                 chunk_upper_bounds: Vec::new(),
                 len: 0,
                 universe: 0,
+                index_hints: Box::new([]),
             };
         }
         let universe = values[values.len() - 1] as u64 + 1;
@@ -169,6 +205,7 @@ impl OptimalPartitionedEliasFano {
                 chunk_upper_bounds: Vec::new(),
                 len: 0,
                 universe: 0,
+                index_hints: Box::new([]),
             };
         }
         // saturating: see EliasFano::from_sorted_u64 (u64::MAX must not wrap)
@@ -353,6 +390,8 @@ impl OptimalPartitionedEliasFano {
         // Padding word for branchless u128 extraction in chunk_get_low
         all_low_bits.push(0);
 
+        let index_hints = Self::build_index_hints(&chunk_starts, n);
+
         Self {
             all_low_bits,
             all_high_bits,
@@ -361,6 +400,7 @@ impl OptimalPartitionedEliasFano {
             chunk_upper_bounds,
             len: n,
             universe,
+            index_hints,
         }
     }
 
@@ -380,7 +420,8 @@ impl OptimalPartitionedEliasFano {
             + self.meta.len() * std::mem::size_of::<PefChunkMeta>()
             + self.chunk_starts.len() * 8
             + self.chunk_upper_bounds.len() * 8
-            + 56 // struct fields
+            + self.index_hints.len() * 4
+            + 72 // struct fields (including Box<[u32]> fat pointer)
     }
 
     #[inline]
@@ -391,16 +432,56 @@ impl OptimalPartitionedEliasFano {
         (self.size_bytes() * 8) as f64 / self.len as f64
     }
 
+    /// Locate the chunk containing global element index `idx` (`idx < self.len`).
+    ///
+    /// Starts at `index_hints[idx >> 8]` and scans forward over the few chunks in that
+    /// 256-element window (falling back to binary search over the window when a dense
+    /// cluster packs > 8 tiny chunks into one window).
+    #[inline]
+    fn chunk_for_index(&self, idx: usize) -> usize {
+        let num_chunks = self.chunk_starts.len();
+        let q = idx >> INDEX_HINT_SHIFT;
+        debug_assert!(q < self.index_hints.len());
+        // SAFETY: `build_index_hints` produces `self.len.div_ceil(256)` entries and the caller
+        // guarantees `idx < self.len`, so `q = idx >> 8 < self.index_hints.len()`.
+        let mut chunk_idx = unsafe { *self.index_hints.get_unchecked(q) } as usize;
+        let hi = if q + 1 < self.index_hints.len() {
+            // SAFETY: `q + 1 < self.index_hints.len()` checked above.
+            let next_hint = unsafe { *self.index_hints.get_unchecked(q + 1) } as usize;
+            if chunk_idx == next_hint {
+                return chunk_idx;
+            }
+            (next_hint + 1).min(num_chunks)
+        } else {
+            num_chunks
+        };
+
+        debug_assert!(hi >= chunk_idx && hi <= num_chunks);
+        if hi - chunk_idx <= 8 {
+            while chunk_idx + 1 < hi {
+                debug_assert!(chunk_idx + 1 < self.chunk_starts.len());
+                // SAFETY: `chunk_idx + 1 < hi <= num_chunks == self.chunk_starts.len()`.
+                if unsafe { *self.chunk_starts.get_unchecked(chunk_idx + 1) } > idx {
+                    break;
+                }
+                chunk_idx += 1;
+            }
+            chunk_idx
+        } else {
+            chunk_idx
+                + self.chunk_starts[chunk_idx..hi]
+                    .partition_point(|&s| s <= idx)
+                    .saturating_sub(1)
+        }
+    }
+
     /// Get the i-th element.
+    #[inline]
     pub fn get(&self, index: usize) -> Option<u64> {
         if index >= self.len || self.chunk_starts.is_empty() {
             return None;
         }
-        // Binary search for the chunk containing this index
-        let chunk_idx = self
-            .chunk_starts
-            .partition_point(|&s| s <= index)
-            .saturating_sub(1);
+        let chunk_idx = self.chunk_for_index(index);
         if chunk_idx >= self.meta.len() || chunk_idx >= self.chunk_starts.len() {
             return None;
         }
@@ -519,18 +600,23 @@ impl OptimalPartitionedEliasFano {
                 high_len_bits: 0,
             };
         };
-        let low_start = (m.low_offset as usize).min(self.all_low_bits.len());
-        let low_end = low_start
-            .saturating_add(m.low_words as usize)
-            .saturating_add(1)
-            .min(self.all_low_bits.len());
-        let high_start = (m.high_offset as usize).min(self.all_high_bits.len());
-        let high_end = high_start
-            .saturating_add(m.high_words as usize)
-            .min(self.all_high_bits.len());
+        let low_start = m.low_offset as usize;
+        let low_end = low_start + m.low_words as usize + 1;
+        let high_start = m.high_offset as usize;
+        let high_end = high_start + m.high_words as usize;
+        debug_assert!(low_end <= self.all_low_bits.len() && high_end <= self.all_high_bits.len());
+        // SAFETY: Both `from_sorted_impl` (including the trailing padding word) and
+        // `TryFrom<RawOptimalPartitionedEliasFano>` enforce `low_offset + low_words + 1 <= all_low_bits.len()`
+        // and `high_offset + high_words <= all_high_bits.len()` for every metadata entry.
+        let (low_bits, high_bits) = unsafe {
+            (
+                self.all_low_bits.get_unchecked(low_start..low_end),
+                self.all_high_bits.get_unchecked(high_start..high_end),
+            )
+        };
         ChunkView {
-            low_bits: &self.all_low_bits[low_start..low_end],
-            high_bits: &self.all_high_bits[high_start..high_end],
+            low_bits,
+            high_bits,
             low_bit_width: (m.low_bit_width as u32).min(63),
             count: m.count as usize,
             min_value: m.min_value,
@@ -744,9 +830,18 @@ impl<'a> OptimalPefCursor<'a> {
         let w_idx = (bit_pos / 64) as usize;
         let b_idx = (bit_pos % 64) as u32;
         let mask = (1u64 << lbw) - 1;
-        let w0 = self.cached_low_bits.get(w_idx).copied().unwrap_or(0) as u128;
-        let w1 = self.cached_low_bits.get(w_idx + 1).copied().unwrap_or(0) as u128;
-        let combined = w0 | (w1 << 64);
+        if w_idx + 1 >= self.cached_low_bits.len() {
+            let w0 = self.cached_low_bits.get(w_idx).copied().unwrap_or(0) as u128;
+            return (w0 >> b_idx) as u64 & mask;
+        }
+        // SAFETY: `w_idx + 1 < self.cached_low_bits.len()` verified above.
+        let (w0, w1) = unsafe {
+            (
+                *self.cached_low_bits.get_unchecked(w_idx),
+                *self.cached_low_bits.get_unchecked(w_idx + 1),
+            )
+        };
+        let combined = w0 as u128 | ((w1 as u128) << 64);
         (combined >> b_idx) as u64 & mask
     }
 
@@ -956,12 +1051,8 @@ impl<'a> OptimalPefCursor<'a> {
             return true;
         }
 
-        // Binary search chunk_starts to find which chunk contains idx
-        let chunk_idx = self
-            .opef
-            .chunk_starts
-            .partition_point(|&s| s <= idx)
-            .saturating_sub(1);
+        // Locate containing chunk via 256-element index hints + short forward scan
+        let chunk_idx = self.opef.chunk_for_index(idx);
         if chunk_idx >= self.opef.meta.len() || chunk_idx >= self.opef.chunk_starts.len() {
             return false;
         }

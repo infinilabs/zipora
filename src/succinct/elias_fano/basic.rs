@@ -419,6 +419,7 @@ impl EliasFano {
     }
 
     /// Get the i-th element. O(1) via select1 on high bits.
+    #[inline]
     pub fn get(&self, index: usize) -> Option<u64> {
         if index >= self.len {
             return None;
@@ -559,49 +560,43 @@ impl EliasFano {
         }
 
         let sample_idx = rank / SELECT1_SAMPLE_RATE;
-        if let Some(&sample_bit_u32) = self.select1_samples.get(sample_idx) {
-            let sample_bit = sample_bit_u32 as usize;
-            let start_word = sample_bit / 64;
-            if sample_bit < self.high_len_bits
-                && let Some(words) = self.high_bits.get(start_word..)
-                && let Some((&first_raw, rest)) = words.split_first()
-            {
-                let mut remaining = rank % SELECT1_SAMPLE_RATE;
-                if remaining == 0 {
-                    return Some(sample_bit);
-                }
-
-                let bit_in_word = (sample_bit % 64) as u32;
-                let first_word = first_raw & ((!1u64) << bit_in_word);
-                let ones = first_word.count_ones() as usize;
-                if remaining <= ones {
-                    return Some(start_word * 64 + select_in_word(first_word, remaining - 1));
-                }
-                remaining -= ones;
-
-                for (offset, &word) in rest.iter().enumerate() {
-                    let ones = word.count_ones() as usize;
-                    if remaining <= ones {
-                        return Some(
-                            (start_word + 1 + offset) * 64 + select_in_word(word, remaining - 1),
-                        );
-                    }
-                    remaining -= ones;
-                }
-                return None;
-            }
+        debug_assert!(sample_idx < self.select1_samples.len());
+        // SAFETY: Both `from_sorted_impl` and `From<EliasFanoWire>` clamp `self.len <= popcount`
+        // and build `select1_samples` with one entry per `SELECT1_SAMPLE_RATE` set bits, so
+        // `rank < self.len` proves `sample_idx < self.select1_samples.len()`.
+        let sample_bit = unsafe { *self.select1_samples.get_unchecked(sample_idx) } as usize;
+        let mut remaining = rank % SELECT1_SAMPLE_RATE;
+        if remaining == 0 {
+            return Some(sample_bit);
         }
 
-        // Fallback if sample table was truncated/corrupted
-        let mut remaining = rank;
-        for (word_idx, &word) in self.high_bits.iter().enumerate() {
+        let mut word_idx = sample_bit / 64;
+        debug_assert!(word_idx < self.high_bits.len());
+        // SAFETY: `build_samples` only records bit offsets `< high_len_bits <= high_bits.len() * 64`,
+        // so `word_idx = sample_bit / 64 < self.high_bits.len()`.
+        let first_raw = unsafe { *self.high_bits.get_unchecked(word_idx) };
+        let bit_in_word = (sample_bit % 64) as u32;
+        let first_word = first_raw & ((!1u64) << bit_in_word);
+        let ones = first_word.count_ones() as usize;
+        if remaining <= ones {
+            return Some(word_idx * 64 + select_in_word(first_word, remaining - 1));
+        }
+        remaining -= ones;
+
+        let high_words = self.high_bits.len();
+        loop {
+            word_idx += 1;
+            debug_assert!(word_idx < high_words);
+            // SAFETY: `rank < self.len <= popcount(self.high_bits)` and `sample_bit` is the
+            // exact `(sample_idx * SELECT1_SAMPLE_RATE)`-th 1-bit, so at least `remaining`
+            // 1-bits remain in `high_bits[word_idx..high_words]`, guaranteeing `word_idx < high_words`.
+            let word = unsafe { *self.high_bits.get_unchecked(word_idx) };
             let ones = word.count_ones() as usize;
-            if remaining < ones {
-                return Some(word_idx * 64 + select_in_word(word, remaining));
+            if remaining <= ones {
+                return Some(word_idx * 64 + select_in_word(word, remaining - 1));
             }
             remaining -= ones;
         }
-        None
     }
 
     /// Select0(rank): find position of the rank-th clear bit (0-indexed).
@@ -609,68 +604,57 @@ impl EliasFano {
     #[inline]
     fn select0(&self, rank: usize) -> Option<usize> {
         let sample_idx = rank / SELECT0_SAMPLE_RATE;
-        let last_word = self.high_bits.len().saturating_sub(1);
-        if let Some(&sample_bit_u32) = self.select0_samples.get(sample_idx) {
-            let sample_bit = sample_bit_u32 as usize;
-            let start_word = sample_bit / 64;
-            if sample_bit < self.high_len_bits
-                && let Some(words) = self.high_bits.get(start_word..)
-                && let Some((&first_raw, rest)) = words.split_first()
-            {
-                let mut remaining = rank % SELECT0_SAMPLE_RATE;
-                if remaining == 0 {
-                    return Some(sample_bit);
-                }
+        let sample_bit = *self.select0_samples.get(sample_idx)? as usize;
+        let mut remaining = rank % SELECT0_SAMPLE_RATE;
+        if remaining == 0 {
+            return Some(sample_bit);
+        }
 
-                let bit_in_word = (sample_bit % 64) as u32;
-                let valid_mask = if start_word < last_word || self.high_len_bits.is_multiple_of(64)
-                {
-                    u64::MAX
-                } else {
-                    (1u64 << (self.high_len_bits % 64)) - 1
-                };
-                let first_inverted = (!first_raw) & valid_mask & ((!1u64) << bit_in_word);
-                let zeros = first_inverted.count_ones() as usize;
-                if remaining <= zeros {
-                    return Some(start_word * 64 + select_in_word(first_inverted, remaining - 1));
-                }
-                remaining -= zeros;
+        let high_words = self.high_bits.len();
+        let last_word = high_words - 1;
+        let last_mask = if self.high_len_bits.is_multiple_of(64) {
+            u64::MAX
+        } else {
+            (1u64 << (self.high_len_bits % 64)) - 1
+        };
 
-                for (offset, &word) in rest.iter().enumerate() {
-                    let word_idx = start_word + 1 + offset;
-                    let valid_mask =
-                        if word_idx < last_word || self.high_len_bits.is_multiple_of(64) {
-                            u64::MAX
-                        } else {
-                            (1u64 << (self.high_len_bits % 64)) - 1
-                        };
-                    let inverted = (!word) & valid_mask;
-                    let zeros = inverted.count_ones() as usize;
-                    if remaining <= zeros {
-                        return Some(word_idx * 64 + select_in_word(inverted, remaining - 1));
-                    }
-                    remaining -= zeros;
-                }
+        let mut word_idx = sample_bit / 64;
+        debug_assert!(word_idx < high_words);
+        // SAFETY: `build_samples` only records clear-bit offsets `< high_len_bits <= high_words * 64`,
+        // so `word_idx < self.high_bits.len()` and `high_words >= 1`.
+        let first_raw = unsafe { *self.high_bits.get_unchecked(word_idx) };
+        let bit_in_word = (sample_bit % 64) as u32;
+        let first_mask = if word_idx < last_word {
+            u64::MAX
+        } else {
+            last_mask
+        };
+        let first_inverted = (!first_raw) & first_mask & ((!1u64) << bit_in_word);
+        let zeros = first_inverted.count_ones() as usize;
+        if remaining <= zeros {
+            return Some(word_idx * 64 + select_in_word(first_inverted, remaining - 1));
+        }
+        remaining -= zeros;
+
+        loop {
+            word_idx += 1;
+            if word_idx >= high_words {
                 return None;
             }
-        }
-
-        // Fallback if sample table was truncated/corrupted
-        let mut remaining = rank;
-        for (word_idx, &word) in self.high_bits.iter().enumerate() {
-            let valid_bits = if (word_idx + 1) * 64 <= self.high_len_bits {
-                64
+            debug_assert!(word_idx < high_words);
+            // SAFETY: `word_idx < high_words == self.high_bits.len()` checked above.
+            let word = unsafe { *self.high_bits.get_unchecked(word_idx) };
+            let inverted = if word_idx < last_word {
+                !word
             } else {
-                self.high_len_bits.saturating_sub(word_idx * 64).min(64)
+                (!word) & last_mask
             };
-            let actual_zeros = valid_bits.saturating_sub(word.count_ones() as usize);
-            if remaining < actual_zeros {
-                let inverted = !word;
-                return Some(word_idx * 64 + select_in_word(inverted, remaining));
+            let zeros = inverted.count_ones() as usize;
+            if remaining <= zeros {
+                return Some(word_idx * 64 + select_in_word(inverted, remaining - 1));
             }
-            remaining -= actual_zeros;
+            remaining -= zeros;
         }
-        None
     }
 }
 
