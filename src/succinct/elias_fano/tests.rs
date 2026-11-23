@@ -2125,4 +2125,253 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_t34_r1_small_chunk_threshold_and_sentinel() {
+        // Exercise both the direct-scan regime (<= 8 chunks) and the hinted + sentinel regime (> 8 chunks),
+        // including exact last-element lookups and out-of-range queries on fresh and reused cursors.
+        let sizes: &[usize] = if cfg!(miri) {
+            &[1, 64, 300]
+        } else {
+            &[1, 64, 300, 1000, 4096, 4097, 8192]
+        };
+        for &n in sizes {
+            let mut x = 0u64;
+            let mut rng = 0x5EED_0000_0000_0001u64 ^ (n as u64);
+            let mut vals = Vec::with_capacity(n);
+            for _ in 0..n {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                x += 1 + (rng % 2000);
+                vals.push(x);
+            }
+            let opef = OptimalPartitionedEliasFano::from_sorted_u64(&vals);
+            let mut reused = opef.cursor();
+            let step = if cfg!(miri) {
+                19
+            } else if n > 2048 {
+                13
+            } else {
+                1
+            };
+            for i in (0..n).step_by(step).chain(std::iter::once(n - 1)) {
+                assert_eq!(opef.get(i), Some(vals[i]), "n={n} get({i})");
+                assert!(reused.advance_to_index(i), "n={n} reused adv({i})");
+                assert_eq!(reused.current(), Some(vals[i]));
+                let mut fresh = opef.cursor();
+                assert!(fresh.advance_to_index(i), "n={n} fresh adv({i})");
+                assert_eq!(fresh.current(), Some(vals[i]));
+            }
+            assert!(!reused.advance_to_index(n));
+            assert!(!reused.advance_to_index(usize::MAX));
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn test_t34_serde_mutation_fuzz_no_panic() {
+        // Deterministic structural and numeric JSON mutation fuzz across EF, PEF, and OPEF:
+        // every mutated payload accepted by `TryFrom` must execute all query/cursor APIs
+        // without panicking or tripping `debug_assert!` near `get_unchecked`.
+        use serde_json::Value;
+
+        struct XorShift64(u64);
+        impl XorShift64 {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn below(&mut self, n: u64) -> u64 {
+                if n == 0 { 0 } else { self.next() % n }
+            }
+        }
+
+        fn count_num(v: &Value) -> usize {
+            match v {
+                Value::Number(_) => 1,
+                Value::Array(a) => a.iter().map(count_num).sum(),
+                Value::Object(o) => o.values().map(count_num).sum(),
+                _ => 0,
+            }
+        }
+        fn nth_num<'a>(v: &'a mut Value, k: &mut usize) -> Option<&'a mut Value> {
+            if v.is_number() {
+                if *k == 0 {
+                    return Some(v);
+                }
+                *k -= 1;
+                return None;
+            }
+            match v {
+                Value::Array(a) => a.iter_mut().find_map(|x| nth_num(x, k)),
+                Value::Object(o) => o.iter_mut().find_map(|(_, x)| nth_num(x, k)),
+                _ => None,
+            }
+        }
+        fn count_arr(v: &Value) -> usize {
+            match v {
+                Value::Array(a) => 1 + a.iter().map(count_arr).sum::<usize>(),
+                Value::Object(o) => o.values().map(count_arr).sum(),
+                _ => 0,
+            }
+        }
+        fn nth_arr<'a>(v: &'a mut Value, k: &mut usize) -> Option<&'a mut Vec<Value>> {
+            match v {
+                Value::Array(a) => {
+                    if *k == 0 {
+                        return Some(a);
+                    }
+                    *k -= 1;
+                    a.iter_mut().find_map(|x| nth_arr(x, k))
+                }
+                Value::Object(o) => o.iter_mut().find_map(|(_, x)| nth_arr(x, k)),
+                _ => None,
+            }
+        }
+        fn mutate(root: &mut Value, r: &mut XorShift64) {
+            let Value::Object(top) = root else { return };
+            let nkeys = top.len() as u64;
+            let Some((_, sub)) = top.iter_mut().nth(r.below(nkeys) as usize) else {
+                return;
+            };
+            if r.below(5) == 0 {
+                let c = count_arr(sub);
+                if c == 0 {
+                    return;
+                }
+                let mut k = r.below(c as u64) as usize;
+                let Some(a) = nth_arr(sub, &mut k) else { return };
+                match r.below(6) {
+                    0 => {
+                        a.pop();
+                    }
+                    1 => a.truncate(a.len() / 2),
+                    2 => a.clear(),
+                    3 => {
+                        if let Some(l) = a.last().cloned() {
+                            a.push(l);
+                        }
+                    }
+                    4 => {
+                        if !a.is_empty() {
+                            let i = r.below(a.len() as u64) as usize;
+                            a.remove(i);
+                        }
+                    }
+                    _ => {
+                        if a.first().is_none_or(|x| x.is_number()) {
+                            a.push(Value::from(r.below(3)));
+                        }
+                    }
+                }
+            } else {
+                let c = count_num(sub);
+                if c == 0 {
+                    return;
+                }
+                let mut k = r.below(c as u64) as usize;
+                let Some(leaf) = nth_num(sub, &mut k) else {
+                    return;
+                };
+                let x = leaf.as_u64().unwrap_or(0);
+                let nv = match r.below(12) {
+                    0 => 0,
+                    1 => 1,
+                    2 => x.wrapping_add(1),
+                    3 => x.saturating_sub(1),
+                    4 => r.below(70),
+                    5 => u32::MAX as u64,
+                    6 => u64::MAX,
+                    7 => x ^ (1u64 << r.below(64)),
+                    8 => x.wrapping_add(64),
+                    9 => 63,
+                    10 => 64,
+                    _ => r.next(),
+                };
+                *leaf = Value::from(nv);
+            }
+        }
+
+        macro_rules! fuzz_type {
+            ($ty:ty, $seed:expr) => {{
+                let shapes: &[usize] = if cfg!(miri) {
+                    &[1, 35]
+                } else {
+                    &[1, 3, 70, 257, 300, 700, 1500]
+                };
+                let bases: Vec<(Vec<u64>, Value)> = shapes
+                    .iter()
+                    .map(|&n| {
+                        let mut r = XorShift64(0xA5A5_0001 ^ n as u64);
+                        let mut x = 0u64;
+                        let mut vals = Vec::with_capacity(n);
+                        for i in 0..n {
+                            x += if i % 16 == 0 { 1 + r.below(100_000) } else { 1 + r.below(4) };
+                            vals.push(x);
+                        }
+                        let obj = <$ty>::from_sorted_u64(&vals);
+                        let json = serde_json::to_value(&obj).unwrap();
+                        (vals, json)
+                    })
+                    .collect();
+
+                let cases = if cfg!(miri) { 4usize } else { 400usize };
+                let mut r = XorShift64($seed);
+                for _ in 0..cases {
+                    let (vals, base) = &bases[r.below(bases.len() as u64) as usize];
+                    let mut v = base.clone();
+                    for _ in 0..(1 + r.below(3)) {
+                        mutate(&mut v, &mut r);
+                    }
+                    if let Ok(x) = serde_json::from_value::<$ty>(v) {
+                        let n = x.len();
+                        for i in [0, 1, n.wrapping_sub(1), n, usize::MAX] {
+                            let _ = x.get(i);
+                        }
+                        for _ in 0..24 {
+                            let _ = x.get(r.below(n as u64 + 2) as usize);
+                            let t = if vals.is_empty() {
+                                r.next()
+                            } else {
+                                vals[r.below(vals.len() as u64) as usize]
+                            };
+                            let _ = x.next_geq(t);
+                        }
+                        let _ = x.next_geq(0);
+                        let _ = x.next_geq(u64::MAX);
+                        let _ = x.iter().take(64).count();
+                        let mut bc = x.batch_cursor();
+                        for _ in 0..64 {
+                            if bc.current().is_none() || !bc.advance() {
+                                break;
+                            }
+                        }
+                        let mut cur = x.cursor();
+                        for _ in 0..24 {
+                            match r.below(4) {
+                                0 => {
+                                    let _ = cur.advance_to_index(r.below(n as u64 + 2) as usize);
+                                }
+                                1 => {
+                                    let _ = cur.advance_to_geq(r.next() >> r.below(64));
+                                }
+                                2 => {
+                                    let _ = cur.advance();
+                                }
+                                _ => cur.reset(),
+                            }
+                            let _ = cur.current();
+                        }
+                    }
+                }
+            }};
+        }
+
+        fuzz_type!(EliasFano, 0x1234_5678_9ABC_DEF1);
+        fuzz_type!(PartitionedEliasFano, 0x2234_5678_9ABC_DEF2);
+        fuzz_type!(OptimalPartitionedEliasFano, 0x3234_5678_9ABC_DEF3);
+    }
 }

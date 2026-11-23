@@ -75,6 +75,8 @@ impl std::convert::TryFrom<RawPartitionedEliasFano> for PartitionedEliasFano {
     type Error = String;
 
     fn try_from(raw: RawPartitionedEliasFano) -> std::result::Result<Self, Self::Error> {
+        // NOTE: `chunk_view`'s `get_unchecked` slices depend on the metadata and offset bounds
+        // checks enforced below.
         if raw.len == 0 {
             if !raw.meta.is_empty()
                 || !raw.chunk_upper_bounds.is_empty()

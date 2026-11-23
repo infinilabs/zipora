@@ -4,6 +4,9 @@ const MAX_CHUNK_SIZE: usize = 512;
 const MIN_CHUNK_SIZE: usize = 1;
 /// Index hint stride: one `u32` chunk hint per 256 elements (0.125 bits/elem).
 const INDEX_HINT_SHIFT: u32 = 8;
+/// Chunk-count threshold below which `chunk_for_index` scans `chunk_starts` directly
+/// without building or consulting `index_hints`.
+const SMALL_CHUNK_SCAN_LIMIT: usize = 8;
 use crate::algorithms::bit_ops::select_in_word;
 
 use super::chunk::{
@@ -42,7 +45,9 @@ pub struct OptimalPartitionedEliasFano {
     chunk_upper_bounds: Vec<u64>,
     len: usize,
     universe: u64,
-    /// Chunk index containing element `q * 256`, for every `q` in `0..len.div_ceil(256)`.
+    /// Chunk index containing element `q * 256`, for every `q` in `0..len.div_ceil(256)`,
+    /// followed by one trailing sentinel equal to `last_chunk` so `index_hints[q + 1]` is
+    /// always in bounds without an end-of-table branch.
     /// Skipped on serialization and rebuilt in `TryFrom<RawOptimalPartitionedEliasFano>`.
     #[cfg_attr(feature = "serde", serde(skip))]
     index_hints: Box<[u32]>,
@@ -65,6 +70,8 @@ impl TryFrom<RawOptimalPartitionedEliasFano> for OptimalPartitionedEliasFano {
     type Error = &'static str;
 
     fn try_from(raw: RawOptimalPartitionedEliasFano) -> Result<Self, Self::Error> {
+        // NOTE: `chunk_view`'s `get_unchecked` slices and `chunk_for_index`'s unchecked lookups
+        // depend on the metadata/offset/monotonicity bounds checks enforced below.
         if raw.len == 0 {
             if !raw.meta.is_empty()
                 || !raw.chunk_starts.is_empty()
@@ -153,9 +160,12 @@ impl TryFrom<RawOptimalPartitionedEliasFano> for OptimalPartitionedEliasFano {
 }
 
 impl OptimalPartitionedEliasFano {
-    /// Build `index_hints[q]` = chunk index containing element `q * 256`.
+    /// Build `index_hints[q]` = chunk index containing element `q * 256`, plus a trailing
+    /// sentinel `last_chunk` at `index_hints[num_hints]` so `q + 1` is always in bounds.
+    /// Returns an empty slice when `chunk_starts.len() <= SMALL_CHUNK_SCAN_LIMIT`, since
+    /// `chunk_for_index` scans `chunk_starts` directly for small chunk counts.
     fn build_index_hints(chunk_starts: &[usize], len: usize) -> Box<[u32]> {
-        if len == 0 || chunk_starts.is_empty() {
+        if len == 0 || chunk_starts.len() <= SMALL_CHUNK_SCAN_LIMIT {
             return Box::new([]);
         }
         assert!(
@@ -163,7 +173,7 @@ impl OptimalPartitionedEliasFano {
             "OptimalPartitionedEliasFano: chunk count exceeds u32::MAX"
         );
         let num_hints = len.div_ceil(1usize << INDEX_HINT_SHIFT);
-        let mut hints = Vec::with_capacity(num_hints);
+        let mut hints = Vec::with_capacity(num_hints + 1);
         let mut chunk_idx = 0usize;
         let last_chunk = chunk_starts.len() - 1;
         for q in 0..num_hints {
@@ -173,6 +183,7 @@ impl OptimalPartitionedEliasFano {
             }
             hints.push(chunk_idx as u32);
         }
+        hints.push(last_chunk as u32);
         hints.into_boxed_slice()
     }
 
@@ -432,47 +443,62 @@ impl OptimalPartitionedEliasFano {
         (self.size_bytes() * 8) as f64 / self.len as f64
     }
 
+    /// Cold fallback for `chunk_for_index` when a dense cluster packs > 8 tiny chunks
+    /// into a single 256-element hint window. Outlined so the slice-indexing panic path
+    /// and binary search do not inflate `advance_to_index` / `get` inline cost.
+    #[cold]
+    #[inline(never)]
+    fn chunk_for_index_fallback(&self, chunk_idx: usize, hi: usize, idx: usize) -> usize {
+        chunk_idx
+            + self.chunk_starts[chunk_idx..hi]
+                .partition_point(|&s| s <= idx)
+                .saturating_sub(1)
+    }
+
     /// Locate the chunk containing global element index `idx` (`idx < self.len`).
     ///
-    /// Starts at `index_hints[idx >> 8]` and scans forward over the few chunks in that
-    /// 256-element window (falling back to binary search over the window when a dense
-    /// cluster packs > 8 tiny chunks into one window).
+    /// For small chunk counts (`<= 8`), skips `index_hints` and scans `chunk_starts`
+    /// directly. For larger lists, starts at `index_hints[idx >> 8]` and scans forward
+    /// over the few chunks in that 256-element window (falling back to a cold binary
+    /// search when > 8 tiny chunks fall in one window).
     #[inline]
     fn chunk_for_index(&self, idx: usize) -> usize {
         let num_chunks = self.chunk_starts.len();
-        let q = idx >> INDEX_HINT_SHIFT;
-        debug_assert!(q < self.index_hints.len());
-        // SAFETY: `build_index_hints` produces `self.len.div_ceil(256)` entries and the caller
-        // guarantees `idx < self.len`, so `q = idx >> 8 < self.index_hints.len()`.
-        let mut chunk_idx = unsafe { *self.index_hints.get_unchecked(q) } as usize;
-        let hi = if q + 1 < self.index_hints.len() {
-            // SAFETY: `q + 1 < self.index_hints.len()` checked above.
-            let next_hint = unsafe { *self.index_hints.get_unchecked(q + 1) } as usize;
-            if chunk_idx == next_hint {
-                return chunk_idx;
-            }
-            (next_hint + 1).min(num_chunks)
+        let (mut chunk_idx, hi) = if num_chunks <= SMALL_CHUNK_SCAN_LIMIT {
+            (0usize, num_chunks)
         } else {
-            num_chunks
+            let q = idx >> INDEX_HINT_SHIFT;
+            debug_assert!(q + 1 < self.index_hints.len());
+            // SAFETY: In this branch `num_chunks > SMALL_CHUNK_SCAN_LIMIT`, so
+            // `build_index_hints` produced `self.len.div_ceil(256) + 1` entries
+            // (including the trailing `last_chunk` sentinel) and the caller guarantees
+            // `idx < self.len`, so `q + 1 < self.index_hints.len()`.
+            let (c, next_hint) = unsafe {
+                (
+                    *self.index_hints.get_unchecked(q) as usize,
+                    *self.index_hints.get_unchecked(q + 1) as usize,
+                )
+            };
+            if c == next_hint {
+                return c;
+            }
+            let h = next_hint + 1;
+            debug_assert!(h >= c && h <= num_chunks);
+            if h - c > SMALL_CHUNK_SCAN_LIMIT {
+                return self.chunk_for_index_fallback(c, h, idx);
+            }
+            (c, h)
         };
 
-        debug_assert!(hi >= chunk_idx && hi <= num_chunks);
-        if hi - chunk_idx <= 8 {
-            while chunk_idx + 1 < hi {
-                debug_assert!(chunk_idx + 1 < self.chunk_starts.len());
-                // SAFETY: `chunk_idx + 1 < hi <= num_chunks == self.chunk_starts.len()`.
-                if unsafe { *self.chunk_starts.get_unchecked(chunk_idx + 1) } > idx {
-                    break;
-                }
-                chunk_idx += 1;
+        while chunk_idx + 1 < hi {
+            debug_assert!(chunk_idx + 1 < self.chunk_starts.len());
+            // SAFETY: `chunk_idx + 1 < hi <= num_chunks == self.chunk_starts.len()`.
+            if unsafe { *self.chunk_starts.get_unchecked(chunk_idx + 1) } > idx {
+                break;
             }
-            chunk_idx
-        } else {
-            chunk_idx
-                + self.chunk_starts[chunk_idx..hi]
-                    .partition_point(|&s| s <= idx)
-                    .saturating_sub(1)
+            chunk_idx += 1;
         }
+        chunk_idx
     }
 
     /// Get the i-th element.
@@ -1042,7 +1068,7 @@ impl<'a> OptimalPefCursor<'a> {
 
     /// Reposition the cursor directly to element at global index `idx`.
     /// Returns false (cursor unchanged) if `idx >= self.opef.len`.
-    #[inline]
+    #[inline(always)]
     pub fn advance_to_index(&mut self, idx: usize) -> bool {
         if idx >= self.opef.len || self.opef.chunk_starts.is_empty() {
             return false;
@@ -1051,14 +1077,15 @@ impl<'a> OptimalPefCursor<'a> {
             return true;
         }
 
-        // Locate containing chunk via 256-element index hints + short forward scan
+        // Locate containing chunk (direct scan for <= 8 chunks, 256-element index hints above)
         let chunk_idx = self.opef.chunk_for_index(idx);
-        if chunk_idx >= self.opef.meta.len() || chunk_idx >= self.opef.chunk_starts.len() {
-            return false;
-        }
-        let Some(local_idx) = idx.checked_sub(self.opef.chunk_starts[chunk_idx]) else {
-            return false;
-        };
+        debug_assert!(chunk_idx < self.opef.meta.len()); // PROVEN: chunk_for_index returns < chunk_starts.len() == meta.len()
+        debug_assert!(chunk_idx < self.opef.chunk_starts.len()); // PROVEN: chunk_for_index returns < chunk_starts.len()
+        // SAFETY: `chunk_for_index` always returns `< self.opef.chunk_starts.len()` and
+        // `chunk_starts[chunk_idx] <= idx` (enforced by construction and `TryFrom`).
+        let chunk_start = unsafe { *self.opef.chunk_starts.get_unchecked(chunk_idx) };
+        debug_assert!(idx >= chunk_start); // PROVEN: chunk_starts[0] == 0 <= idx and chunk_for_index stops at largest chunk_starts[c] <= idx
+        let local_idx = idx - chunk_start;
 
         // Switch chunk if needed
         if chunk_idx != self.chunk_idx {
