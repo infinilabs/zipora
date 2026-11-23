@@ -7,6 +7,7 @@
 use crate::entropy::{EntropyStats, bit_ops::BitOps};
 use crate::error::{Result, ZiporaError};
 use crate::system::get_cpu_features;
+use std::sync::OnceLock;
 
 /// Stream-mode magic byte: single-frame FSE stream (plan.md 7.4).
 /// Every top-level FSE stream starts with one of these mode bytes so the
@@ -503,10 +504,8 @@ impl FseTable {
 
             // Fill alias table (like memset(&ari[x], j, F) in reference).
             // normalize_frequencies_exact guarantees position + freq <= table_size.
-            for i in 0..freq {
-                let pos = (position + i) as usize;
-                alias_table[pos] = symbol as u8;
-            }
+            let pos = position as usize;
+            alias_table[pos..pos + freq as usize].fill(symbol as u8);
 
             position += freq;
         }
@@ -537,6 +536,87 @@ impl FseTable {
         })
     }
 
+    /// Create an encoder-only FSE table without allocating unused decoder buffers
+    /// (`states`, `nb_bits_table`, `state_deltas`, `alias_table`, `dec_symbols`).
+    pub(crate) fn new_for_encoder(
+        frequencies: &[u32; 256],
+        total_freq: u64,
+        config: &FseConfig,
+    ) -> Result<Self> {
+        let mut table = Self {
+            states: Box::default(),
+            nb_bits_table: Box::default(),
+            new_state_base: Box::new([0u16; 256]),
+            state_deltas: Box::default(),
+            enc_symbols: [FseEncSymbol::default(); 256],
+            dec_symbols: [FseDecSymbol::default(); 256],
+            alias_table: Box::default(),
+            fast_div: FastDivision::new(1),
+            table_log: 12,
+            max_symbol: 0,
+            frequencies: [0u32; 256],
+            hardware: config.hardware,
+        };
+        table.refill_for_encoder(frequencies, total_freq, config)?;
+        Ok(table)
+    }
+
+    /// Refill encoder-only tables (`enc_symbols`, `frequencies`, `max_symbol`) in place
+    /// without reallocating or touching unused decoder-only scratch buffers.
+    pub(crate) fn refill_for_encoder(
+        &mut self,
+        frequencies: &[u32; 256],
+        total_freq: u64,
+        config: &FseConfig,
+    ) -> Result<()> {
+        config.validate()?;
+
+        if total_freq == 0 {
+            return Err(ZiporaError::invalid_data(
+                "No symbols found in frequency table",
+            ));
+        }
+        let max_symbol = match frequencies.iter().rposition(|&freq| freq > 0) {
+            Some(symbol) => symbol as u8,
+            None => {
+                return Err(ZiporaError::invalid_data(
+                    "No symbols found in frequency table",
+                ));
+            }
+        };
+
+        const TF_SHIFT: u8 = 12;
+        let table_size = 1usize << TF_SHIFT;
+        debug_assert_eq!(
+            frequencies.iter().map(|&f| f as u64).sum::<u64>(),
+            total_freq
+        );
+
+        let normalized_freqs = Self::normalize_frequencies_exact_with_total(
+            frequencies,
+            table_size as u32,
+            total_freq,
+        )?;
+
+        self.enc_symbols.fill(FseEncSymbol::default());
+        let mut position = 0u32;
+        for symbol in 0..=max_symbol as usize {
+            let freq = normalized_freqs[symbol];
+            if freq == 0 {
+                continue;
+            }
+            Self::init_enc_symbol(&mut self.enc_symbols[symbol], position, freq, TF_SHIFT);
+            position += freq;
+        }
+        debug_assert_eq!(position as usize, table_size);
+
+        self.table_log = TF_SHIFT;
+        self.max_symbol = max_symbol;
+        self.frequencies = normalized_freqs;
+        self.hardware = config.hardware;
+        Ok(())
+    }
+
     /// Exact frequency normalization for the rANS state tables.
     ///
     /// Guarantees (required for lossless coding):
@@ -553,6 +633,14 @@ impl FseTable {
         table_size: u32,
     ) -> Result<[u32; 256]> {
         let total: u64 = frequencies.iter().map(|&f| f as u64).sum();
+        Self::normalize_frequencies_exact_with_total(frequencies, table_size, total)
+    }
+
+    fn normalize_frequencies_exact_with_total(
+        frequencies: &[u32; 256],
+        table_size: u32,
+        total: u64,
+    ) -> Result<[u32; 256]> {
         if total == 0 {
             return Err(ZiporaError::invalid_data("No frequencies to normalize"));
         }
@@ -568,11 +656,23 @@ impl FseTable {
         // Proportional floor allocation, with a minimum of 1 per present symbol.
         let mut normalized = [0u32; 256];
         let mut assigned: u64 = 0;
-        for (i, &freq) in frequencies.iter().enumerate() {
-            if freq > 0 {
-                let scaled = ((freq as u64 * table_size as u64) / total) as u32;
-                normalized[i] = scaled.max(1);
-                assigned += normalized[i] as u64;
+        let ts = table_size as u64;
+        if total.is_power_of_two() {
+            let shift = total.trailing_zeros();
+            for (i, &freq) in frequencies.iter().enumerate() {
+                if freq > 0 {
+                    let scaled = ((freq as u64 * ts) >> shift) as u32;
+                    normalized[i] = scaled.max(1);
+                    assigned += normalized[i] as u64;
+                }
+            }
+        } else {
+            for (i, &freq) in frequencies.iter().enumerate() {
+                if freq > 0 {
+                    let scaled = ((freq as u64 * ts) / total) as u32;
+                    normalized[i] = scaled.max(1);
+                    assigned += normalized[i] as u64;
+                }
             }
         }
 
@@ -617,6 +717,32 @@ impl FseTable {
         Ok(normalized)
     }
 
+    /// Compute Alverson's 64-bit reciprocal `(rcp_freq, rcp_shift)` for `freq >= 2`.
+    const fn compute_rcp_freq(freq: u32) -> (u64, u8) {
+        let shift = 1u32 + (freq - 1).ilog2();
+        let x0 = (freq - 1) as u64;
+        let x1 = 1u64 << (shift + 31);
+        let f = freq as u64;
+        let t1 = x1 / f;
+        let x0_extended = x0 + ((x1 % f) << 32);
+        let t0 = x0_extended / f;
+        (t0 + (t1 << 32), (shift - 1) as u8)
+    }
+
+    /// Compile-time reciprocal LUT for `freq <= 512` (4 KiB `.rodata`), eliminating
+    /// per-symbol 64-bit hardware divisions during adaptive FSE table refill.
+    const RCP_LUT_MAX: usize = 512;
+    const RCP_FREQ_LUT: [u64; Self::RCP_LUT_MAX + 1] = {
+        let mut lut = [0u64; Self::RCP_LUT_MAX + 1];
+        lut[1] = !0u64;
+        let mut f = 2usize;
+        while f <= Self::RCP_LUT_MAX {
+            lut[f] = Self::compute_rcp_freq(f as u32).0;
+            f += 1;
+        }
+        lut
+    };
+
     /// Initialize encoding symbol (based on advanced Rans64EncSymbolInit)
     fn init_enc_symbol(sym: &mut FseEncSymbol, start: u32, freq: u32, scale_bits: u8) {
         assert!(scale_bits <= 31);
@@ -631,23 +757,14 @@ impl FseTable {
             sym.rcp_freq = !0u64; // ~0
             sym.rcp_shift = 0;
             sym.bias = (start + (1u32 << scale_bits) - 1) as u16;
+        } else if (freq as usize) <= Self::RCP_LUT_MAX {
+            sym.rcp_freq = Self::RCP_FREQ_LUT[freq as usize];
+            sym.rcp_shift = (freq - 1).ilog2() as u8;
+            sym.bias = start as u16;
         } else {
-            // Alverson's "Integer Division using reciprocals"
-            let mut shift = 0u32;
-            while freq > (1u32 << shift) {
-                shift += 1;
-            }
-
-            // Calculate reciprocal using 64-bit arithmetic
-            let x0 = freq - 1;
-            let x1 = 1u64 << (shift + 31);
-
-            let t1 = x1 / freq as u64;
-            let x0_extended = (x0 as u64) + ((x1 % freq as u64) << 32);
-            let t0 = x0_extended / freq as u64;
-
-            sym.rcp_freq = t0 + (t1 << 32);
-            sym.rcp_shift = (shift - 1) as u8;
+            let (rcp_freq, rcp_shift) = Self::compute_rcp_freq(freq);
+            sym.rcp_freq = rcp_freq;
+            sym.rcp_shift = rcp_shift;
             sym.bias = start as u16;
         }
     }
@@ -787,6 +904,22 @@ impl FseTable {
     }
 }
 
+/// Pending inputs for lazy `FseEncoder::stats()` computation.
+#[derive(Debug, Clone, Copy)]
+enum PendingFseStats {
+    Empty,
+    /// Exact frequencies of the last compressed input live in `FseEncoder::frequency_stats`.
+    FromFrequencyStats {
+        input_size: usize,
+        output_size: usize,
+    },
+    /// Exact frequencies of the last compressed input live in `FseEncoder::stats_histogram`.
+    FromStatsHistogram {
+        input_size: usize,
+        output_size: usize,
+    },
+}
+
 /// FSE encoder with ZSTD optimizations
 pub struct FseEncoder {
     /// Encoder configuration
@@ -798,8 +931,14 @@ pub struct FseEncoder {
     /// Symbol frequency statistics for adaptive mode
     frequency_stats: [u32; 256],
 
-    /// Compression statistics
-    stats: EntropyStats,
+    /// Reusable exact-input histogram for lazy `stats()` in non-adaptive / dictionary modes
+    stats_histogram: [u32; 256],
+
+    /// Pending inputs for lazy `EntropyStats` computation
+    pending_stats: PendingFseStats,
+
+    /// Lazily materialized compression statistics (`OnceLock` preserves `Send + Sync`)
+    stats_cache: OnceLock<EntropyStats>,
 
     /// Dictionary for improved compression (optional)
     dictionary: Option<Vec<u8>>,
@@ -823,7 +962,9 @@ impl FseEncoder {
             config,
             table: None,
             frequency_stats: [0; 256],
-            stats: EntropyStats::new(0, 0, 0.0),
+            stats_histogram: [0; 256],
+            pending_stats: PendingFseStats::Empty,
+            stats_cache: OnceLock::new(),
             dictionary: None,
             states: [1, 1, 1, 1], // Initial states for advanced encoding
             _bit_ops: BitOps::new(),
@@ -840,60 +981,104 @@ impl FseEncoder {
 
     /// Analyze symbol frequencies with hardware acceleration
     pub fn analyze_frequencies(&mut self, data: &[u8]) -> Result<()> {
-        // Reset frequency counters
-        self.frequency_stats.fill(0);
-
-        // Use the multi-lane histogram for larger inputs
-        if data.len() >= 64 {
-            self.count_frequencies_unrolled(data);
-        } else {
-            self.count_frequencies_scalar(data);
+        // Materialize any pending stats that reference `self.frequency_stats`
+        // before overwriting it on a direct caller invocation.
+        if matches!(
+            self.pending_stats,
+            PendingFseStats::FromFrequencyStats { .. }
+        ) {
+            let _ = self.stats();
         }
+        self.analyze_frequencies_internal(data)
+    }
+
+    fn count_frequencies_into(data: &[u8], dst: &mut [u32; 256]) {
+        if data.len() >= 2048 {
+            // 8-lane unrolled histogram gives an 8-byte separation between hits to
+            // the same lane, minimizing store-to-load forwarding stalls on skewed text.
+            let mut lanes = [[0u32; 256]; 8];
+            let (chunks, remainder) = data.as_chunks::<8>();
+            for &[b0, b1, b2, b3, b4, b5, b6, b7] in chunks {
+                lanes[0][b0 as usize] += 1;
+                lanes[1][b1 as usize] += 1;
+                lanes[2][b2 as usize] += 1;
+                lanes[3][b3 as usize] += 1;
+                lanes[4][b4 as usize] += 1;
+                lanes[5][b5 as usize] += 1;
+                lanes[6][b6 as usize] += 1;
+                lanes[7][b7 as usize] += 1;
+            }
+            for &byte in remainder {
+                lanes[0][byte as usize] += 1;
+            }
+            for i in 0..256 {
+                dst[i] = lanes[0][i]
+                    + lanes[1][i]
+                    + lanes[2][i]
+                    + lanes[3][i]
+                    + lanes[4][i]
+                    + lanes[5][i]
+                    + lanes[6][i]
+                    + lanes[7][i];
+            }
+        } else if data.len() >= 64 {
+            // 4-lane unrolled histogram breaks store-to-load forwarding stalls on
+            // runs of repeated bytes and overwrites `dst` directly (avoiding a
+            // separate 1 KiB memset of `dst`).
+            let mut lanes = [[0u32; 256]; 4];
+            let (chunks, remainder) = data.as_chunks::<8>();
+            for &[b0, b1, b2, b3, b4, b5, b6, b7] in chunks {
+                lanes[0][b0 as usize] += 1;
+                lanes[1][b1 as usize] += 1;
+                lanes[2][b2 as usize] += 1;
+                lanes[3][b3 as usize] += 1;
+                lanes[0][b4 as usize] += 1;
+                lanes[1][b5 as usize] += 1;
+                lanes[2][b6 as usize] += 1;
+                lanes[3][b7 as usize] += 1;
+            }
+            for &byte in remainder {
+                lanes[0][byte as usize] += 1;
+            }
+            for i in 0..256 {
+                dst[i] = lanes[0][i] + lanes[1][i] + lanes[2][i] + lanes[3][i];
+            }
+        } else {
+            dst.fill(0);
+            for &byte in data {
+                dst[byte as usize] += 1;
+            }
+        }
+    }
+
+    fn count_data_into_frequency_stats(&mut self, data: &[u8]) {
+        Self::count_frequencies_into(data, &mut self.frequency_stats);
+    }
+
+    fn analyze_frequencies_internal(&mut self, data: &[u8]) -> Result<()> {
+        self.count_data_into_frequency_stats(data);
+        let mut total_freq = data.len() as u64;
 
         // If we have a dictionary, incorporate its frequencies
         if let Some(ref dict) = self.dictionary {
             for &byte in dict {
                 self.frequency_stats[byte as usize] += 1;
             }
+            total_freq += dict.len() as u64;
         }
 
-        // Build compression table from frequencies
-        self.table = Some(FseTable::new(&self.frequency_stats, &self.config)?);
+        // Refill encoder-only table in place without allocating unused decode buffers
+        if let Some(table) = self.table.as_mut() {
+            table.refill_for_encoder(&self.frequency_stats, total_freq, &self.config)?;
+        } else {
+            self.table = Some(FseTable::new_for_encoder(
+                &self.frequency_stats,
+                total_freq,
+                &self.config,
+            )?);
+        }
 
         Ok(())
-    }
-
-    /// Scalar frequency counting (fallback)
-    fn count_frequencies_scalar(&mut self, data: &[u8]) {
-        for &byte in data {
-            self.frequency_stats[byte as usize] += 1;
-        }
-    }
-
-    /// 4-lane unrolled frequency counting for larger inputs
-    ///
-    /// Four independent counter tables break the store-to-load dependency
-    /// that serializes a single-table histogram on runs of equal bytes.
-    /// (Replaces a pseudo-SIMD path that round-tripped each 32-byte chunk
-    /// through a ymm register onto the stack and then counted with a scalar
-    /// loop anyway — pure overhead, no vector arithmetic.)
-    fn count_frequencies_unrolled(&mut self, data: &[u8]) {
-        let mut lanes = [[0u32; 256]; 4];
-
-        let (chunks, remainder) = data.as_chunks::<4>();
-        for &[b0, b1, b2, b3] in chunks {
-            lanes[0][b0 as usize] += 1;
-            lanes[1][b1 as usize] += 1;
-            lanes[2][b2 as usize] += 1;
-            lanes[3][b3 as usize] += 1;
-        }
-        for &byte in remainder {
-            self.frequency_stats[byte as usize] += 1;
-        }
-
-        for i in 0..256 {
-            self.frequency_stats[i] += lanes[0][i] + lanes[1][i] + lanes[2][i] + lanes[3][i];
-        }
     }
 
     /// Compress data using FSE algorithm
@@ -913,10 +1098,27 @@ impl FseEncoder {
             )));
         }
 
+        // Fast uncompressed fallback for very small adaptive inputs (< 100 bytes)
+        // avoids allocating or refilling a 20.5 KiB FSE table that is never read.
+        if data.len() < 100 && self.config.adaptive {
+            let mut output = Vec::with_capacity(data.len() + 6);
+            output.push(FSE_MODE_SINGLE);
+            output.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            output.push(0xFF);
+            output.extend_from_slice(data);
+            self.count_data_into_frequency_stats(data);
+            self.pending_stats = PendingFseStats::FromFrequencyStats {
+                input_size: data.len(),
+                output_size: output.len(),
+            };
+            self.stats_cache = OnceLock::new();
+            return Ok(output);
+        }
+
         // Analyze frequencies if in adaptive mode or no table exists
         let analyzed_this_call = self.config.adaptive || self.table.is_none();
         if analyzed_this_call {
-            self.analyze_frequencies(data)?;
+            self.analyze_frequencies_internal(data)?;
         }
 
         if self.table.is_none() {
@@ -935,12 +1137,98 @@ impl FseEncoder {
         }
 
         // Single-threaded compression, framed with the single-mode byte in a single allocation
-        self.compress_single_with_mode(data, true, frequencies_match_data)
+        self.compress_single_with_mode(data, true, frequencies_match_data, true)
     }
 
     /// Single-threaded compression (internal, ZSTD-compatible)
     fn compress_single_internal(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-        self.compress_single_with_mode(data, false, false)
+        self.compress_single_with_mode(data, false, false, false)
+    }
+
+    fn record_lazy_stats(&mut self, data: &[u8], output_size: usize, frequencies_match_data: bool) {
+        if frequencies_match_data {
+            self.pending_stats = PendingFseStats::FromFrequencyStats {
+                input_size: data.len(),
+                output_size,
+            };
+        } else {
+            Self::count_frequencies_into(data, &mut self.stats_histogram);
+            self.pending_stats = PendingFseStats::FromStatsHistogram {
+                input_size: data.len(),
+                output_size,
+            };
+        }
+        self.stats_cache = OnceLock::new();
+    }
+
+    /// Encode `data` in reverse rANS order in 4,096-symbol chunks using branchless
+    /// renormalization directly into `output`'s spare capacity.
+    ///
+    /// In any multi-symbol table (`1 <= freq <= 4095`, `bias + freq <= 4096`), every
+    /// encoded state satisfies `state < 2^48`, so after any renorm (`state >>= 32`,
+    /// yielding `state < 2^16`) encoding the next symbol produces `state < 2^28 < 2^36`,
+    /// which cannot trigger a renorm. Thus at most `ceil(m / 2)` symbols in an
+    /// `m`-symbol chunk can emit a 4-byte word, bounding chunk output to `<= 2 * m + 4`
+    /// bytes (plus 4 bytes for the trailing speculative write = `<= 2 * m + 8`).
+    fn encode_rans_chunks<const CHECK_MISSING: bool>(
+        data: &[u8],
+        enc_syms: &[FseEncSymbol; 256],
+        output: &mut Vec<u8>,
+        current_state: &mut u64,
+    ) -> Result<()> {
+        const CHUNK_SYMS: usize = 4096;
+        const CHUNK_HEADROOM: usize = CHUNK_SYMS * 2 + 8;
+
+        let mut state = *current_state;
+        let mut remaining = data;
+        while !remaining.is_empty() {
+            let chunk_len = remaining.len().min(CHUNK_SYMS);
+            let split = remaining.len() - chunk_len;
+            let (head, tail) = remaining.split_at(split);
+            remaining = head;
+
+            output.reserve(CHUNK_HEADROOM);
+            let dst = output.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+            let mut local_pos = 0usize;
+            for &symbol in tail.iter().rev() {
+                let sym = &enc_syms[symbol as usize];
+                if CHECK_MISSING && sym.freq == 0 {
+                    return Err(ZiporaError::invalid_data(format!(
+                        "symbol {} not present in FSE table (was the table built from different data?)",
+                        symbol
+                    )));
+                }
+                // Renormalize before encoding: x_max = ((65536 >> 12) << 32) * freq = freq << 36.
+                // Keeping the ~12.5% renorm branch lets the 87.5% not-taken path issue `mulx`
+                // without waiting on a `cmp + cmov` dependency, while writing directly into
+                // pre-reserved spare capacity avoids `Vec::extend_from_slice` overhead.
+                let x_max = (sym.freq as u64) << 36;
+                if state >= x_max {
+                    let word = (state as u32).to_le();
+                    // SAFETY: `output.reserve(CHUNK_HEADROOM)` ensures at least `CHUNK_HEADROOM`
+                    // (8200) writable spare bytes at `dst`. `tail.len() <= CHUNK_SYMS` (4096) and
+                    // no two consecutive symbols in a multi-symbol table can both renorm, so at
+                    // most 2048 writes occur per chunk (`local_pos + 4 <= 8192 < 8200`).
+                    unsafe {
+                        dst.add(local_pos).cast::<u32>().write_unaligned(word);
+                    }
+                    local_pos += 4;
+                    state >>= 32;
+                }
+
+                let q = FseTable::mul_hi(state, sym.rcp_freq) >> sym.rcp_shift;
+                state = state + (sym.bias as u64) + q * (sym.cmpl_freq as u64);
+            }
+            let new_len = output.len() + local_pos;
+            // SAFETY: `output.reserve(CHUNK_HEADROOM)` guarantees `new_len <= output.capacity()`
+            // (`local_pos <= 8192 < 8200`), and every 4-byte increment of `local_pos` was
+            // preceded by initializing those 4 bytes via `write_unaligned`.
+            unsafe {
+                output.set_len(new_len);
+            }
+        }
+        *current_state = state;
+        Ok(())
     }
 
     fn compress_single_with_mode(
@@ -948,6 +1236,7 @@ impl FseEncoder {
         data: &[u8],
         with_mode_byte: bool,
         frequencies_match_data: bool,
+        record_stats: bool,
     ) -> Result<Vec<u8>> {
         // SAFETY: This is called from compress() which creates self.table if None
         let table = self.table.as_ref().expect("FSE table must be initialized");
@@ -964,19 +1253,18 @@ impl FseEncoder {
             output.push(0xFF); // Special marker for uncompressed data
             output.extend_from_slice(data);
 
-            // Update statistics for uncompressed fallback
-            let entropy = if frequencies_match_data {
-                EntropyStats::calculate_entropy_from_frequencies(&self.frequency_stats, data.len())
-            } else {
-                EntropyStats::calculate_entropy(data)
-            };
-            self.stats = EntropyStats::new(data.len(), output.len(), entropy);
+            if record_stats {
+                self.record_lazy_stats(data, output.len(), frequencies_match_data);
+            }
 
             return Ok(output);
         }
 
-        // Prepare output with compact header
-        let mut output = Vec::with_capacity(data.len() + 256 + mode_len);
+        // Prepare output with compact header (max header is 1 + 4 + 1 + 2 + 256*5 = 1288 bytes)
+        // plus one chunk's headroom so compressible blocks up to ~64 KiB need one allocation
+        // while staying below glibc's 128 KiB mmap threshold.
+        const INITIAL_HEADROOM: usize = 4096 * 2 + 8;
+        let mut output = Vec::with_capacity(data.len() + 1296 + INITIAL_HEADROOM + mode_len);
         if with_mode_byte {
             output.push(FSE_MODE_SINGLE);
         }
@@ -985,23 +1273,26 @@ impl FseEncoder {
         output.extend_from_slice(&(data.len() as u32).to_le_bytes());
         output.push(table.table_log);
 
-        // Write compact frequency table (only non-zero frequencies)
-        let mut non_zero_symbols = Vec::with_capacity(256);
+        // Write compact frequency table (only non-zero frequencies) on the stack (no heap alloc)
+        let mut non_zero_symbols = [(0u8, 0u32); 256];
+        let mut non_zero_len = 0usize;
         for (symbol, &freq) in table.frequencies.iter().enumerate() {
             if freq > 0 && symbol <= table.max_symbol as usize {
-                non_zero_symbols.push((symbol as u8, freq));
+                non_zero_symbols[non_zero_len] = (symbol as u8, freq);
+                non_zero_len += 1;
             }
         }
+        let non_zero_slice = &non_zero_symbols[..non_zero_len];
 
         const INITIAL_STATE: u64 = 1u64 << 12; // 4096 (TOTFREQ)
 
         // Write number of non-zero symbols (use u16 to handle up to 256 symbols)
-        output.extend_from_slice(&(non_zero_symbols.len() as u16).to_le_bytes());
+        output.extend_from_slice(&(non_zero_len as u16).to_le_bytes());
 
         // Write symbol-frequency pairs
-        for &(symbol, freq) in &non_zero_symbols {
+        for &(symbol, freq) in non_zero_slice {
             output.push(symbol);
-            let header_freq = if non_zero_symbols.len() == 1 {
+            let header_freq = if non_zero_len == 1 {
                 data.len() as u32
             } else {
                 freq
@@ -1013,48 +1304,37 @@ impl FseEncoder {
         // table strictly increases state (eliminating zero-bit fixed points).
         let mut current_state = INITIAL_STATE;
 
-        if non_zero_symbols.len() == 1 {
-            let only_symbol = non_zero_symbols[0].0;
+        if non_zero_len == 1 {
+            let only_symbol = non_zero_slice[0].0;
             if let Some(&bad_sym) = data.iter().find(|&&s| s != only_symbol) {
                 return Err(ZiporaError::invalid_data(format!(
                     "symbol {} not present in FSE table (was the table built from different data?)",
                     bad_sym
                 )));
             }
+        } else if frequencies_match_data {
+            Self::encode_rans_chunks::<false>(
+                data,
+                &table.enc_symbols,
+                &mut output,
+                &mut current_state,
+            )?;
         } else {
-            // Encode symbols in reverse order (FSE/rANS style)
-            for &symbol in data.iter().rev() {
-                let sym = &table.enc_symbols[symbol as usize];
-                if sym.freq == 0 {
-                    return Err(ZiporaError::invalid_data(format!(
-                        "symbol {} not present in FSE table (was the table built from different data?)",
-                        symbol
-                    )));
-                }
-
-                // Renormalize before encoding: x_max = ((65536 >> 12) << 32) * freq = freq << 36
-                let x_max = (sym.freq as u64) << 36;
-                if current_state >= x_max {
-                    output.extend_from_slice(&(current_state as u32).to_le_bytes());
-                    current_state >>= 32;
-                }
-
-                let q = FseTable::mul_hi(current_state, sym.rcp_freq) >> sym.rcp_shift;
-                current_state = current_state + (sym.bias as u64) + q * (sym.cmpl_freq as u64);
-            }
+            Self::encode_rans_chunks::<true>(
+                data,
+                &table.enc_symbols,
+                &mut output,
+                &mut current_state,
+            )?;
         }
 
         // Write final state at the END of output (rANS style)
         let state_bytes = current_state.to_le_bytes();
         output.extend_from_slice(&state_bytes);
 
-        // Update statistics without a redundant 2nd histogram pass over `data`
-        let entropy = if frequencies_match_data {
-            EntropyStats::calculate_entropy_from_frequencies(&self.frequency_stats, data.len())
-        } else {
-            EntropyStats::calculate_entropy(data)
-        };
-        self.stats = EntropyStats::new(data.len(), output.len(), entropy);
+        if record_stats {
+            self.record_lazy_stats(data, output.len(), frequencies_match_data);
+        }
 
         self.states[0] = current_state;
         Ok(output)
@@ -1069,14 +1349,14 @@ impl FseEncoder {
     ) -> Result<Vec<u8>> {
         let block_size = self.config.block_size;
         if block_size == 0 || num_blocks <= 1 || data.len() <= block_size {
-            return self.compress_single_with_mode(data, true, frequencies_match_data);
+            return self.compress_single_with_mode(data, true, frequencies_match_data, true);
         }
 
         let chunks: Vec<&[u8]> = data.chunks(block_size).collect();
 
         // If we don't have enough chunks for parallelization, fall back to single-threaded
         if chunks.len() <= 1 {
-            return self.compress_single_with_mode(data, true, frequencies_match_data);
+            return self.compress_single_with_mode(data, true, frequencies_match_data, true);
         }
 
         // Clone the table to avoid borrowing issues
@@ -1173,14 +1453,9 @@ impl FseEncoder {
             })?
         };
 
-        // Merge compressed chunks with metadata and update statistics
+        // Merge compressed chunks with metadata and record lazy statistics
         let output = self.merge_compressed_blocks(compressed_chunks)?;
-        let entropy = if frequencies_match_data {
-            EntropyStats::calculate_entropy_from_frequencies(&self.frequency_stats, data.len())
-        } else {
-            EntropyStats::calculate_entropy(data)
-        };
-        self.stats = EntropyStats::new(data.len(), output.len(), entropy);
+        self.record_lazy_stats(data, output.len(), frequencies_match_data);
         Ok(output)
     }
 
@@ -1205,16 +1480,40 @@ impl FseEncoder {
         Ok(output)
     }
 
-    /// Get compression statistics
+    /// Get compression statistics (computed lazily on first access after `compress`).
     pub fn stats(&self) -> &EntropyStats {
-        &self.stats
+        self.stats_cache.get_or_init(|| match self.pending_stats {
+            PendingFseStats::Empty => EntropyStats::new(0, 0, 0.0),
+            PendingFseStats::FromFrequencyStats {
+                input_size,
+                output_size,
+            } => {
+                let entropy = EntropyStats::calculate_entropy_from_frequencies(
+                    &self.frequency_stats,
+                    input_size,
+                );
+                EntropyStats::new(input_size, output_size, entropy)
+            }
+            PendingFseStats::FromStatsHistogram {
+                input_size,
+                output_size,
+            } => {
+                let entropy = EntropyStats::calculate_entropy_from_frequencies(
+                    &self.stats_histogram,
+                    input_size,
+                );
+                EntropyStats::new(input_size, output_size, entropy)
+            }
+        })
     }
 
     /// Reset encoder state
     pub fn reset(&mut self) {
         self.table = None;
         self.frequency_stats.fill(0);
-        self.stats = EntropyStats::new(0, 0, 0.0);
+        self.stats_histogram.fill(0);
+        self.pending_stats = PendingFseStats::Empty;
+        self.stats_cache = OnceLock::new();
         self.states = [1, 1, 1, 1];
         self.state_selector = 0;
     }
@@ -1838,6 +2137,119 @@ mod tests {
         let caps = HardwareCapabilities::default();
         // Just ensure construction doesn't crash; prefetch defaults to enabled.
         assert!(caps.prefetch);
+    }
+
+    #[test]
+    fn test_v2_fse_output_bytes_stable_across_calls() {
+        // A lazily filled `stats()` must keep the encoder's auto traits (use `OnceLock`, not `OnceCell`).
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<FseEncoder>();
+        let data = b"zipora entropy golden stability ".repeat(400);
+        let mut enc = FseEncoder::new(FseConfig::default()).unwrap();
+        let a = enc.compress(&data).unwrap();
+        let b = enc.compress(&data).unwrap();
+        assert_eq!(a, b);
+        // The bytes must not depend on the detected CPU features either.
+        let scalar = FseConfig {
+            hardware: HardwareCapabilities {
+                bmi2: false,
+                avx2: false,
+                prefetch: false,
+                popcnt: false,
+            },
+            ..FseConfig::default()
+        };
+        assert_eq!(FseEncoder::new(scalar).unwrap().compress(&data).unwrap(), a);
+        let fnv = a.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| {
+            (h ^ x as u64).wrapping_mul(0x0100_0000_01b3)
+        });
+        // Pinned at v5.0.0: `format_spec_golden_tests` does not cover FSE.
+        assert_eq!((a.len(), fnv), (6_280, 0x7e54_df3c_bfb8_d828));
+        let mut dec = FseDecoder::with_config(FseConfig::default()).unwrap();
+        assert_eq!(dec.decompress(&a).unwrap(), data);
+    }
+
+    #[test]
+    fn test_t35_fse_rcp_lut_matches_reference_formula() {
+        for freq in 2u32..=4096 {
+            let mut shift = 0u32;
+            while freq > (1u32 << shift) {
+                shift += 1;
+            }
+            let x0 = freq - 1;
+            let x1 = 1u64 << (shift + 31);
+            let t1 = x1 / freq as u64;
+            let x0_extended = (x0 as u64) + ((x1 % freq as u64) << 32);
+            let t0 = x0_extended / freq as u64;
+            let expected_rcp = t0 + (t1 << 32);
+            let expected_shift = (shift - 1) as u8;
+
+            let (got_rcp, got_shift) = FseTable::compute_rcp_freq(freq);
+            assert_eq!(got_rcp, expected_rcp, "rcp mismatch for freq={freq}");
+            assert_eq!(got_shift, expected_shift, "shift mismatch for freq={freq}");
+            if (freq as usize) <= FseTable::RCP_LUT_MAX {
+                assert_eq!(
+                    FseTable::RCP_FREQ_LUT[freq as usize],
+                    expected_rcp,
+                    "RCP_FREQ_LUT mismatch for freq={freq}"
+                );
+                assert_eq!(
+                    (freq - 1).ilog2() as u8,
+                    expected_shift,
+                    "ilog2 shift mismatch for freq={freq}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_t35_fse_chunk_boundaries_lazy_stats_and_missing_symbol() -> Result<()> {
+        let mut enc = FseEncoder::new(FseConfig::default())?;
+        let mut dec = FseDecoder::with_config(FseConfig::default())?;
+
+        // Cover < 100B fast path, 4-lane histogram, 8-lane histogram (>= 2048B),
+        // and 4096-symbol chunk boundaries (4095, 4096, 4097, 8192).
+        let sizes: &[usize] = if cfg!(miri) {
+            &[1, 63, 64, 99, 100, 101, 300]
+        } else {
+            &[
+                1, 63, 64, 99, 100, 101, 300, 1000, 2047, 2048, 2049, 4095, 4096, 4097, 8192,
+            ]
+        };
+        for &len in sizes {
+            let data: Vec<u8> = (0..len).map(|i| ((i * 7 + (i >> 3)) % 29) as u8).collect();
+            let compressed = enc.compress(&data)?;
+            assert_eq!(dec.decompress(&compressed)?, data, "roundtrip len={len}");
+            // Verify lazy stats match freshly calculated stats and reset cleanly on each call.
+            let expected_entropy = EntropyStats::calculate_entropy(&data);
+            let s = enc.stats();
+            assert_eq!(s.input_size, len);
+            assert_eq!(s.output_size, compressed.len());
+            assert!(
+                (s.entropy - expected_entropy).abs() < 1e-12,
+                "len={len}: got {} expected {}",
+                s.entropy,
+                expected_entropy
+            );
+        }
+
+        // Calling analyze_frequencies after compress must materialize pending stats first.
+        let p1: Vec<u8> = (0..200).map(|i| (i % 3) as u8).collect();
+        let _ = enc.compress(&p1)?;
+        let expected_p1 = EntropyStats::calculate_entropy(&p1);
+        let p2: Vec<u8> = (0..200).map(|i| (i % 17) as u8).collect();
+        enc.analyze_frequencies(&p2)?;
+        assert!((enc.stats().entropy - expected_p1).abs() < 1e-12);
+
+        // Non-adaptive missing symbol error must trigger cleanly inside CHECK_MISSING=true loop.
+        let mut na = FseEncoder::new(FseConfig::realtime())?;
+        na.analyze_frequencies(&p1)?;
+        let bad: Vec<u8> = (0..150)
+            .map(|i| if i == 75 { 250u8 } else { 0u8 })
+            .collect();
+        assert!(na.compress(&bad).is_err());
+
+        Ok(())
     }
 }
 
