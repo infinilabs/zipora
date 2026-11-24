@@ -295,11 +295,11 @@ impl<'a> Bm25BatchScorer<'a> {
         self.score(fieldnorm_bytes[doc_id as usize], tf)
     }
 
-    /// Batch score with prefetch — scores `doc_ids` array with look-ahead prefetch.
+    /// Batch score with prefetch — scores `doc_ids` array via SIMD.
     ///
-    /// For each posting, prefetches the fieldnorm byte of the doc 4 positions ahead
-    /// in the array. This is useful for semi-sequential access patterns like scoring
-    /// a term's posting list where doc IDs are sorted but not contiguous.
+    /// Looks up `norm_table[fieldnorm_bytes[doc_ids[i]]]` directly into SIMD registers
+    /// (avoiding microcoded `vpgather*` and stack-buffer stalls) and computes IEEE-754
+    /// bit-identical BM25 scores in parallel (16-wide AVX-512, 8-wide AVX2, or scalar).
     ///
     /// # Arguments
     /// * `fieldnorm_bytes` - The full fieldnorm byte array (indexed by doc_id)
@@ -316,21 +316,208 @@ impl<'a> Bm25BatchScorer<'a> {
         let n = doc_ids.len();
         assert_eq!(tfs.len(), n);
         assert!(scores.len() >= n);
+        if n == 0 {
+            return;
+        }
 
         let doc_ids = &doc_ids[..n];
         let tfs = &tfs[..n];
         let scores = &mut scores[..n];
 
-        const PREFETCH_DISTANCE: usize = 4;
+        #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+        {
+            if crate::algorithms::simd_search::has_avx512f() {
+                // SAFETY: AVX-512F support verified by runtime feature check; slice lengths
+                // validated above (`doc_ids.len() == tfs.len() == scores.len() == n`).
+                unsafe {
+                    self.batch_score_with_prefetch_avx512(fieldnorm_bytes, doc_ids, tfs, scores, n);
+                }
+                return;
+            }
+        }
 
+        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+        {
+            if crate::algorithms::simd_search::has_avx2() {
+                // SAFETY: AVX2 support verified by runtime feature check; slice lengths
+                // validated above (`doc_ids.len() == tfs.len() == scores.len() == n`).
+                unsafe {
+                    self.batch_score_with_prefetch_avx2(fieldnorm_bytes, doc_ids, tfs, scores, n);
+                }
+                return;
+            }
+        }
+
+        self.batch_score_with_prefetch_scalar(fieldnorm_bytes, doc_ids, tfs, scores, n);
+    }
+
+    /// Scalar fallback for `batch_score_with_prefetch` (handles remainders and non-SIMD targets).
+    #[inline]
+    fn batch_score_with_prefetch_scalar(
+        &self,
+        fieldnorm_bytes: &[u8],
+        doc_ids: &[u32],
+        tfs: &[u16],
+        scores: &mut [f32],
+        n: usize,
+    ) {
+        let doc_ids = &doc_ids[..n];
+        let tfs = &tfs[..n];
+        let scores = &mut scores[..n];
+        const PREFETCH_DISTANCE: usize = 4;
         for i in 0..n {
             if i + PREFETCH_DISTANCE < n {
                 prefetch_fieldnorm(fieldnorm_bytes, doc_ids[i + PREFETCH_DISTANCE]);
             }
-
             let tf_f = tfs[i] as f32;
             let len_norm = self.norm_table[fieldnorm_bytes[doc_ids[i] as usize] as usize];
             scores[i] = self.idf_k1p1 * tf_f / (tf_f + len_norm);
+        }
+    }
+
+    /// AVX-512 vectorized scoring for indexed `doc_ids` — 16 postings per iteration.
+    ///
+    /// Performs 16 checked scalar lookups into `self.norm_table[fieldnorm_bytes[doc_id]]`,
+    /// packs them into a ZMM register via `_mm512_setr_ps`, and computes 16 IEEE-754
+    /// bit-identical BM25 scores in parallel.
+    ///
+    /// # Safety
+    /// Caller must ensure `avx512f` is supported on the current CPU and that
+    /// `doc_ids.len() == n`, `tfs.len() == n`, and `scores.len() >= n`.
+    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    #[target_feature(enable = "avx512f")]
+    // SAFETY: Caller verified `avx512f` runtime feature support and slice lengths `>= n`.
+    unsafe fn batch_score_with_prefetch_avx512(
+        &self,
+        fieldnorm_bytes: &[u8],
+        doc_ids: &[u32],
+        tfs: &[u16],
+        scores: &mut [f32],
+        n: usize,
+    ) {
+        use std::arch::x86_64::*;
+
+        let idf_k1p1_vec = _mm512_set1_ps(self.idf_k1p1);
+        let table = &self.norm_table;
+        let tfs_ptr = tfs.as_ptr();
+        let out_ptr = scores.as_mut_ptr();
+        let chunks = n / 16;
+
+        for chunk in 0..chunks {
+            let base = chunk * 16;
+            let ids = &doc_ids[base..base + 16];
+            let n0 = table[fieldnorm_bytes[ids[0] as usize] as usize];
+            let n1 = table[fieldnorm_bytes[ids[1] as usize] as usize];
+            let n2 = table[fieldnorm_bytes[ids[2] as usize] as usize];
+            let n3 = table[fieldnorm_bytes[ids[3] as usize] as usize];
+            let n4 = table[fieldnorm_bytes[ids[4] as usize] as usize];
+            let n5 = table[fieldnorm_bytes[ids[5] as usize] as usize];
+            let n6 = table[fieldnorm_bytes[ids[6] as usize] as usize];
+            let n7 = table[fieldnorm_bytes[ids[7] as usize] as usize];
+            let n8 = table[fieldnorm_bytes[ids[8] as usize] as usize];
+            let n9 = table[fieldnorm_bytes[ids[9] as usize] as usize];
+            let n10 = table[fieldnorm_bytes[ids[10] as usize] as usize];
+            let n11 = table[fieldnorm_bytes[ids[11] as usize] as usize];
+            let n12 = table[fieldnorm_bytes[ids[12] as usize] as usize];
+            let n13 = table[fieldnorm_bytes[ids[13] as usize] as usize];
+            let n14 = table[fieldnorm_bytes[ids[14] as usize] as usize];
+            let n15 = table[fieldnorm_bytes[ids[15] as usize] as usize];
+
+            // SAFETY: AVX-512F guaranteed by #[target_feature(enable = "avx512f")];
+            // `base + 16 <= n == tfs.len() <= scores.len()`.
+            unsafe {
+                let norms = _mm512_setr_ps(
+                    n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, n14, n15,
+                );
+                let tfs_u16 = _mm256_loadu_si256(tfs_ptr.add(base) as *const __m256i);
+                let tfs_i32 = _mm512_cvtepu16_epi32(tfs_u16);
+                let tfs_f32 = _mm512_cvtepi32_ps(tfs_i32);
+
+                let denom = _mm512_add_ps(tfs_f32, norms);
+                let numer = _mm512_mul_ps(idf_k1p1_vec, tfs_f32);
+                let result = _mm512_div_ps(numer, denom);
+                _mm512_storeu_ps(out_ptr.add(base), result);
+            }
+        }
+
+        let rem_base = chunks * 16;
+        if rem_base < n {
+            self.batch_score_with_prefetch_scalar(
+                fieldnorm_bytes,
+                &doc_ids[rem_base..n],
+                &tfs[rem_base..n],
+                &mut scores[rem_base..n],
+                n - rem_base,
+            );
+        }
+    }
+
+    /// AVX2 vectorized scoring for indexed `doc_ids` — 8 postings per iteration.
+    ///
+    /// Performs 8 checked scalar lookups into `self.norm_table[fieldnorm_bytes[doc_id]]`,
+    /// packs them directly into a YMM register via `_mm256_setr_ps` (avoiding microcoded
+    /// `vpgather*` and stack-buffer store-to-load forwarding stalls), and computes 8 IEEE-754
+    /// bit-identical BM25 scores in parallel.
+    ///
+    /// # Safety
+    /// Caller must ensure `avx2` is supported on the current CPU and that
+    /// `doc_ids.len() == n`, `tfs.len() == n`, and `scores.len() >= n`.
+    #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+    #[target_feature(enable = "avx2")]
+    // SAFETY: Caller verified `avx2` runtime feature support and slice lengths `>= n`.
+    unsafe fn batch_score_with_prefetch_avx2(
+        &self,
+        fieldnorm_bytes: &[u8],
+        doc_ids: &[u32],
+        tfs: &[u16],
+        scores: &mut [f32],
+        n: usize,
+    ) {
+        use std::arch::x86_64::*;
+
+        let idf_k1p1_vec = _mm256_set1_ps(self.idf_k1p1);
+        let table = &self.norm_table;
+        let tfs_ptr = tfs.as_ptr();
+        let out_ptr = scores.as_mut_ptr();
+        let chunks = n / 8;
+
+        for chunk in 0..chunks {
+            let base = chunk * 8;
+            let ids = &doc_ids[base..base + 8];
+            let n0 = table[fieldnorm_bytes[ids[0] as usize] as usize];
+            let n1 = table[fieldnorm_bytes[ids[1] as usize] as usize];
+            let n2 = table[fieldnorm_bytes[ids[2] as usize] as usize];
+            let n3 = table[fieldnorm_bytes[ids[3] as usize] as usize];
+            let n4 = table[fieldnorm_bytes[ids[4] as usize] as usize];
+            let n5 = table[fieldnorm_bytes[ids[5] as usize] as usize];
+            let n6 = table[fieldnorm_bytes[ids[6] as usize] as usize];
+            let n7 = table[fieldnorm_bytes[ids[7] as usize] as usize];
+
+            // SAFETY: AVX2 guaranteed by #[target_feature(enable = "avx2")];
+            // `base + 8 <= n == tfs.len() <= scores.len()`.
+            unsafe {
+                let norms = _mm256_setr_ps(n0, n1, n2, n3, n4, n5, n6, n7);
+
+                let tfs_u16 = _mm_loadu_si128(tfs_ptr.add(base) as *const __m128i);
+                let tfs_i32 = _mm256_cvtepu16_epi32(tfs_u16);
+                let tfs_f32 = _mm256_cvtepi32_ps(tfs_i32);
+
+                let denom = _mm256_add_ps(tfs_f32, norms);
+                let numer = _mm256_mul_ps(idf_k1p1_vec, tfs_f32);
+                let result = _mm256_div_ps(numer, denom);
+                _mm256_storeu_ps(out_ptr.add(base), result);
+            }
+        }
+
+        let rem_base = chunks * 8;
+        if rem_base < n {
+            self.batch_score_with_prefetch_scalar(
+                fieldnorm_bytes,
+                &doc_ids[rem_base..n],
+                &tfs[rem_base..n],
+                &mut scores[rem_base..n],
+                n - rem_base,
+            );
         }
     }
 }
@@ -903,5 +1090,115 @@ mod tests {
         println!(
             "TIMING batch_score {a:.4} ns/doc\nTIMING score_loop {b:.4} ns/doc\nTIMING batch_prefetch {c:.4} ns/doc\nTIMING build_score_table {d:.4} ns/cell"
         );
+    }
+
+    #[test]
+    fn test_v2_prefetch_path_bit_identical_to_scalar() {
+        let norms: Vec<u8> = (0..4096u32).map(|i| (i * 37 % 251) as u8).collect();
+        let doc_ids: Vec<u32> = (0..1000u32).map(|i| (i * 7) % 4096).collect();
+        let tfs: Vec<u16> = (0..1000u16).map(|i| 1 + (i % 5)).collect();
+        let (norm_table, idf, k1) = make_test_scorer();
+        let scorer = Bm25BatchScorer::new(&norm_table, idf, k1);
+        let mut a = vec![0f32; 1000];
+        scorer.batch_score_with_prefetch(&norms, &doc_ids, &tfs, &mut a);
+        for i in 0..1000 {
+            let s = scorer.score(norms[doc_ids[i] as usize], tfs[i]);
+            assert_eq!(a[i].to_bits(), s.to_bits(), "i={i}");
+        }
+    }
+
+    #[test]
+    fn test_t37_all_sizes_and_tail_bytes_bit_identical() {
+        let (norm_table, idf, k1) = make_test_scorer();
+        let scorer = Bm25BatchScorer::new(&norm_table, idf, k1);
+
+        // Exercise empty, sub-vector, chunk-boundary (63, 64, 65), last-3-bytes of fieldnorm_bytes
+        // (including short fieldnorm_bytes len 1..=5), all-tf==1, tf==0, and mixed.
+        for &fn_len in &[1usize, 2, 3, 4, 5, 512] {
+            let norms: Vec<u8> = (0..fn_len as u32).map(|i| (i * 53 % 256) as u8).collect();
+            let sizes: &[usize] = if cfg!(miri) || fn_len < 16 {
+                &[0, 1, 7, 8, 9, 16, 17]
+            } else {
+                &[
+                    0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 63, 64, 65, 127, 128, 129, 300,
+                ]
+            };
+            for &n in sizes {
+                let doc_ids: Vec<u32> = (0..n as u32).map(|i| (i * 11) % fn_len as u32).collect();
+                for mode in 0..3 {
+                    let tfs: Vec<u16> = match mode {
+                        0 => vec![1u16; n],
+                        1 => (0..n as u16).map(|i| i % 6).collect(),
+                        _ => (0..n as u16)
+                            .map(|i| if (i % 16) < 8 { 1 } else { 2 + (i % 9) })
+                            .collect(),
+                    };
+                    let mut out_pf = vec![-7.0f32; n + 3];
+                    scorer.batch_score_with_prefetch(&norms, &doc_ids, &tfs, &mut out_pf);
+                    let contig: Vec<u8> = doc_ids.iter().map(|&d| norms[d as usize]).collect();
+                    let mut out_simd = vec![0.0f32; n];
+                    scorer.batch_score(&contig, &tfs, &mut out_simd);
+                    for i in 0..n {
+                        let expected = scorer.score(contig[i], tfs[i]);
+                        assert_eq!(
+                            out_pf[i].to_bits(),
+                            expected.to_bits(),
+                            "pf fn_len={fn_len} n={n} mode={mode} i={i}"
+                        );
+                        assert_eq!(
+                            out_simd[i].to_bits(),
+                            expected.to_bits(),
+                            "simd fn_len={fn_len} n={n} mode={mode} i={i}"
+                        );
+                    }
+                    // Trailing slack in `scores` beyond `n` must remain untouched.
+                    assert_eq!(&out_pf[n..], &[-7.0f32; 3]);
+                }
+            }
+        }
+
+        // Verify extreme tf values (0, 1, u16::MAX) remain IEEE-754 bit-identical.
+        let norms: Vec<u8> = (0..256u16).map(|i| i as u8).collect();
+        let doc_ids: Vec<u32> = (0..37u32).map(|i| (i * 17) % 256).collect();
+        let tfs: Vec<u16> = (0..37u16)
+            .map(|i| match i % 4 {
+                0 => 0,
+                1 => 1,
+                2 => u16::MAX,
+                _ => 1234,
+            })
+            .collect();
+        let mut out_pf = vec![0.0f32; 37];
+        scorer.batch_score_with_prefetch(&norms, &doc_ids, &tfs, &mut out_pf);
+        for i in 0..37 {
+            let expected = scorer.score(norms[doc_ids[i] as usize], tfs[i]);
+            assert_eq!(out_pf[i].to_bits(), expected.to_bits(), "extreme i={i}");
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_t37_prefetch_panics_on_out_of_range_doc_id() {
+        let (norm_table, idf, k1) = make_test_scorer();
+        let scorer = Bm25BatchScorer::new(&norm_table, idf, k1);
+        let norms = vec![10u8; 32];
+        // Exercise out-of-range doc_id inside a full 8-lane SIMD vector (lane 5).
+        let doc_ids = vec![0u32, 5, 1, 2, 3, 32, 4, 6];
+        let tfs = vec![1u16; 8];
+        let mut scores = vec![0.0f32; 8];
+        scorer.batch_score_with_prefetch(&norms, &doc_ids, &tfs, &mut scores);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_t37_prefetch_panics_on_u32_max_doc_id() {
+        let (norm_table, idf, k1) = make_test_scorer();
+        let scorer = Bm25BatchScorer::new(&norm_table, idf, k1);
+        let norms = vec![10u8; 32];
+        // Verify MSB-set doc_id (u32::MAX) panics via checked indexing.
+        let doc_ids = vec![0u32, 1, 2, 3, u32::MAX, 5, 6, 7];
+        let tfs = vec![1u16; 8];
+        let mut scores = vec![0.0f32; 8];
+        scorer.batch_score_with_prefetch(&norms, &doc_ids, &tfs, &mut scores);
     }
 }
