@@ -39,13 +39,16 @@ CARGO := cargo
 #
 # Neither build runs the SIMD arms of simd_dispatch!/simd_feature_check! (both
 # macros compile them out under cfg(miri)), code selected through CpuFeatures
-# (its detection returns all-false under cfg(miri)), code behind a has_*()
-# helper that returns false under cfg!(miri), or any AVX-512 code (haswell has
-# none). The miri_cspp, miri_simd, miri_string, miri_io and miri_algorithms
-# comments say which #[target_feature] kernels their suites run; the miri_core
-# and miri_pool suites run none in either build.
+# (its detection returns all-false under cfg(miri)), or code behind a has_*()
+# helper that returns false under cfg!(miri). AVX-512 kernels are excluded from
+# MIRI_SIMD_RUSTFLAGS (haswell has none), except where a target adds a dedicated
+# +avx512f Miri step (see miri_c12). The miri_cspp, miri_simd, miri_string,
+# miri_io, miri_algorithms, and miri_c12 comments say which #[target_feature]
+# kernels their suites run; the miri_core and miri_pool suites run none in
+# either build.
 ifeq ($(shell uname -m),x86_64)
 MIRI_SIMD_RUSTFLAGS := -C target-cpu=haswell -C target-feature=+bmi2,+avx2,+popcnt
+MIRI_AVX512_RUSTFLAGS := -C target-cpu=haswell -C target-feature=+bmi2,+avx2,+popcnt,+avx512f
 endif
 ifdef MIRI_SCALAR
 MIRI_RUSTFLAGS :=
@@ -415,9 +418,19 @@ miri_ffi:
 	$(CARGO_MIRI) test --lib --features ffi ffi:: -- --test-threads=1
 
 # Stage 13 (plan.md C12) subsystems under Miri: system:: (excluding process::,
-# which spawns OS subprocesses), simd::, scoring:: (runs batch_score_avx2 in the
-# default SIMD build and batch_score_scalar under MIRI_SCALAR=1), config::,
-# cache::, statistics::, and the C12.1 IntVec width-validation test.
+# which spawns OS subprocesses), simd::, scoring::, config::, cache::,
+# statistics::, and the C12.1 IntVec width-validation test.
+# In scoring::, public entry points call has_avx2()/has_avx512f() which return
+# false under cfg!(miri), so batch_score() exercises its scalar fallback while
+# batch_score_with_prefetch() exercises its x86_64 baseline SSE2 path (inline
+# SSE2 for 2<=n<8 and batch_score_with_prefetch_sse2_raw for n>=8) in both
+# builds (scalar fallback when compiled without feature="simd"). Direct kernel
+# tests in scoring::bm25::tests execute batch_score_with_prefetch_scalar and
+# batch_score_with_prefetch_sse2 in both builds, batch_score_avx2 and
+# batch_score_with_prefetch_avx2 under MIRI_SIMD_RUSTFLAGS, and the extra
+# +avx512f step below executes batch_score_with_prefetch_avx512 (skipped under
+# MIRI_SCALAR=1; batch_score_avx512 uses _mm512_i32gather_ps which Miri does
+# not implement).
 # -Zmiri-disable-isolation is enabled because cache::simple_tests and
 # config::tests write temporary files and read environment variables.
 miri_c12:
@@ -430,6 +443,13 @@ miri_c12:
 		cache::buffer:: cache::simple_tests:: \
 		statistics:: \
 		containers::specialized::int_vec::tests::test_c12_1_int_vec_from_slice_returns_err_instead_of_aborting_on_invalid_element_width
+ifneq ($(MIRI_AVX512_RUSTFLAGS),)
+ifndef MIRI_SCALAR
+	RUSTFLAGS="$(MIRI_AVX512_RUSTFLAGS)" CARGO_TARGET_DIR=target/miri-avx512 \
+	$(CARGO) +nightly miri test --lib -- --test-threads=1 \
+		scoring::bm25::tests::test_t37_r1_prefetch_simd_kernels_bit_identical
+endif
+endif
 
 # The suites whose #[target_feature] kernels differ between the two builds,
 # rebuilt with no target features (MIRI_SCALAR=1, target/miri-scalar), so the

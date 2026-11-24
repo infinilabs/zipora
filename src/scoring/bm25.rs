@@ -299,7 +299,7 @@ impl<'a> Bm25BatchScorer<'a> {
     ///
     /// Looks up `norm_table[fieldnorm_bytes[doc_ids[i]]]` directly into SIMD registers
     /// (avoiding microcoded `vpgather*` and stack-buffer stalls) and computes IEEE-754
-    /// bit-identical BM25 scores in parallel (16-wide AVX-512, 8-wide AVX2, or scalar).
+    /// bit-identical BM25 scores in parallel (16-wide AVX-512, 8-wide AVX2, 4-wide SSE2, or scalar).
     ///
     /// # Arguments
     /// * `fieldnorm_bytes` - The full fieldnorm byte array (indexed by doc_id)
@@ -316,39 +316,483 @@ impl<'a> Bm25BatchScorer<'a> {
         let n = doc_ids.len();
         assert_eq!(tfs.len(), n);
         assert!(scores.len() >= n);
+
+        // Fast inline path for `n == 1` (checked first so callers' loops unswitch
+        // single-posting calls cleanly with zero inner loop or branch overhead).
+        if n == 1 {
+            let tf0 = tfs[0] as f32;
+            let ln0 = self.norm_table[fieldnorm_bytes[doc_ids[0] as usize] as usize];
+            scores[0] = self.idf_k1p1 * tf0 / (tf0 + ln0);
+            return;
+        }
+
+        let fn_len = fieldnorm_bytes.len();
+        if (fn_len | n) <= u32::MAX as usize {
+            let packed_lens = ((fn_len as u64) << 32) | (n as u64);
+            // SAFETY: `doc_ids.len() == n`, `tfs.len() == n`, `scores.len() >= n`, and
+            // both `fn_len` and `n` fit lossless in `u32` inside `packed_lens`.
+            unsafe {
+                self.batch_score_with_prefetch_simd_dispatch(
+                    fieldnorm_bytes.as_ptr(),
+                    doc_ids.as_ptr(),
+                    tfs.as_ptr(),
+                    scores.as_mut_ptr(),
+                    packed_lens,
+                );
+            }
+            return;
+        }
+
+        self.batch_score_with_prefetch_scalar(fieldnorm_bytes, doc_ids, tfs, &mut scores[..n]);
+    }
+
+    /// Cached x86_64 SIMD capability bits for `batch_score_with_prefetch`:
+    /// `0` = uninitialized, bit 0 = AVX2, bit 1 = AVX-512F, bit 7 = initialized sentinel.
+    #[cfg(all(target_arch = "x86_64", any(feature = "simd", feature = "avx512")))]
+    #[inline]
+    fn prefetch_simd_caps_cached() -> &'static std::sync::atomic::AtomicU8 {
+        static CAPS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        &CAPS
+    }
+
+    /// Cold one-time initializer + tail-dispatch for `batch_score_with_prefetch_simd_dispatch`.
+    ///
+    /// # Safety
+    /// Caller must ensure all pointers are non-null, properly aligned, and valid for
+    /// `fieldnorm_len = (packed_lens >> 32)` (`fieldnorm_ptr`) and `n = (packed_lens as u32)`
+    /// (`doc_ids_ptr`, `tfs_ptr`, `scores_ptr`) elements.
+    #[cfg(all(target_arch = "x86_64", any(feature = "simd", feature = "avx512")))]
+    #[inline(never)]
+    #[cold]
+    unsafe fn batch_score_with_prefetch_init_and_dispatch(
+        &self,
+        fieldnorm_ptr: *const u8,
+        doc_ids_ptr: *const u32,
+        tfs_ptr: *const u16,
+        scores_ptr: *mut f32,
+        packed_lens: u64,
+    ) {
+        let mut bits = 0x80u8;
+        if !cfg!(miri) {
+            #[cfg(feature = "simd")]
+            if crate::algorithms::simd_search::has_avx2() {
+                bits |= 1;
+            }
+            #[cfg(feature = "avx512")]
+            if crate::algorithms::simd_search::has_avx512f() {
+                bits |= 2;
+            }
+        }
+        Self::prefetch_simd_caps_cached().store(bits, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: Caller invariants forwarded unchanged.
+        unsafe {
+            self.batch_score_with_prefetch_simd_dispatch(
+                fieldnorm_ptr,
+                doc_ids_ptr,
+                tfs_ptr,
+                scores_ptr,
+                packed_lens,
+            );
+        }
+    }
+
+    /// Runtime SIMD dispatch for `batch_score_with_prefetch` when `n != 1`.
+    ///
+    /// Uses a 6-register SysV ABI (`packed_lens = (fieldnorm_len << 32) | n`) so all arguments
+    /// stay in registers with zero stack spills and direct tail calls to the SIMD kernels.
+    /// Handles `n == 0` (immediate return) and `2 <= n < 8` (inline baseline SSE2 + tail-called
+    /// 0..3 scalar remainder), and dispatches `n >= 8` to AVX2 (8-wide) or AVX-512F (16-wide,
+    /// when `n >= 16`) with SSE2/scalar fallback.
+    ///
+    /// # Safety
+    /// Caller must ensure all pointers are non-null, properly aligned, and valid for
+    /// `fieldnorm_len = (packed_lens >> 32)` (`fieldnorm_ptr`) and `n = (packed_lens as u32)`
+    /// (`doc_ids_ptr`, `tfs_ptr`, `scores_ptr`) elements.
+    #[inline(never)]
+    unsafe fn batch_score_with_prefetch_simd_dispatch(
+        &self,
+        fieldnorm_ptr: *const u8,
+        doc_ids_ptr: *const u32,
+        tfs_ptr: *const u16,
+        scores_ptr: *mut f32,
+        packed_lens: u64,
+    ) {
+        let n = (packed_lens as u32) as usize;
+
+        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+        if n < 8 {
+            use std::arch::x86_64::*;
+
+            let fieldnorm_len = (packed_lens >> 32) as usize;
+
+            if n >= 4 {
+                // SAFETY: Caller validated non-null aligned pointers for `fieldnorm_len` and `n`.
+                let (fieldnorm_bytes, doc_ids) = unsafe {
+                    (
+                        std::slice::from_raw_parts(fieldnorm_ptr, fieldnorm_len),
+                        std::slice::from_raw_parts(doc_ids_ptr, n),
+                    )
+                };
+                let table = &self.norm_table;
+
+                // SAFETY: Baseline SSE2 is guaranteed on x86_64; `n >= 4`.
+                unsafe {
+                    let b0 = fieldnorm_bytes[doc_ids[0] as usize] as usize;
+                    let b1 = fieldnorm_bytes[doc_ids[1] as usize] as usize;
+                    let p01 = _mm_unpacklo_ps(_mm_set_ss(table[b0]), _mm_set_ss(table[b1]));
+                    let b2 = fieldnorm_bytes[doc_ids[2] as usize] as usize;
+                    let b3 = fieldnorm_bytes[doc_ids[3] as usize] as usize;
+                    let p23 = _mm_unpacklo_ps(_mm_set_ss(table[b2]), _mm_set_ss(table[b3]));
+                    let norms = _mm_movelh_ps(p01, p23);
+
+                    let idf_k1p1_vec = _mm_set1_ps(self.idf_k1p1);
+                    let zero = _mm_setzero_si128();
+                    let tfs_u16 = _mm_loadl_epi64(tfs_ptr as *const __m128i);
+                    let tfs_i32 = _mm_unpacklo_epi16(tfs_u16, zero);
+                    let tfs_f32 = _mm_cvtepi32_ps(tfs_i32);
+
+                    let denom = _mm_add_ps(tfs_f32, norms);
+                    let numer = _mm_mul_ps(idf_k1p1_vec, tfs_f32);
+                    let result = _mm_div_ps(numer, denom);
+                    _mm_storeu_ps(scores_ptr, result);
+                }
+
+                if n > 4 {
+                    // SAFETY: `4 < n`, and raw SIMD stores to `scores_ptr[0..4]` have completed.
+                    let (tfs, scores_tail) = unsafe {
+                        (
+                            std::slice::from_raw_parts(tfs_ptr, n),
+                            std::slice::from_raw_parts_mut(scores_ptr.add(4), n - 4),
+                        )
+                    };
+                    self.batch_score_with_prefetch_scalar_short(
+                        fieldnorm_bytes,
+                        &doc_ids[4..n],
+                        &tfs[4..n],
+                        scores_tail,
+                    );
+                }
+                return;
+            }
+            if n == 0 {
+                return;
+            }
+            // SAFETY: Caller validated non-null aligned pointers for `fieldnorm_len` and `n`.
+            let (fieldnorm_bytes, doc_ids, tfs) = unsafe {
+                (
+                    std::slice::from_raw_parts(fieldnorm_ptr, fieldnorm_len),
+                    std::slice::from_raw_parts(doc_ids_ptr, n),
+                    std::slice::from_raw_parts(tfs_ptr, n),
+                )
+            };
+            let table = &self.norm_table;
+            if n == 2 {
+                let n0 = table[fieldnorm_bytes[doc_ids[0] as usize] as usize];
+                let n1 = table[fieldnorm_bytes[doc_ids[1] as usize] as usize];
+                // SAFETY: Baseline SSE2 guaranteed; `n == 2` guarantees >= 4 bytes at `tfs_ptr` and >= 8 bytes at `scores_ptr`.
+                unsafe {
+                    let idf_k1p1_vec = _mm_set1_ps(self.idf_k1p1);
+                    let zero = _mm_setzero_si128();
+                    let norms = _mm_movelh_ps(
+                        _mm_unpacklo_ps(_mm_set_ss(n0), _mm_set_ss(n1)),
+                        _mm_set1_ps(1.0),
+                    );
+                    let tf01 = std::ptr::read_unaligned(tfs_ptr as *const u32) as i32;
+                    let tfs_i32 = _mm_unpacklo_epi16(_mm_cvtsi32_si128(tf01), zero);
+                    let tfs_f32 = _mm_cvtepi32_ps(tfs_i32);
+                    let result = _mm_div_ps(
+                        _mm_mul_ps(idf_k1p1_vec, tfs_f32),
+                        _mm_add_ps(tfs_f32, norms),
+                    );
+                    _mm_storel_epi64(scores_ptr as *mut __m128i, _mm_castps_si128(result));
+                }
+                return;
+            }
+            if n == 3 {
+                let n0 = table[fieldnorm_bytes[doc_ids[0] as usize] as usize];
+                let n1 = table[fieldnorm_bytes[doc_ids[1] as usize] as usize];
+                let n2 = table[fieldnorm_bytes[doc_ids[2] as usize] as usize];
+                // SAFETY: Baseline SSE2 guaranteed; `n == 3` guarantees >= 6 bytes at `tfs_ptr` and >= 12 bytes at `scores_ptr`.
+                unsafe {
+                    let idf_k1p1_vec = _mm_set1_ps(self.idf_k1p1);
+                    let zero = _mm_setzero_si128();
+                    let p01 = _mm_unpacklo_ps(_mm_set_ss(n0), _mm_set_ss(n1));
+                    let p23 = _mm_unpacklo_ps(_mm_set_ss(n2), _mm_set_ss(1.0));
+                    let norms = _mm_movelh_ps(p01, p23);
+                    let tf01 = std::ptr::read_unaligned(tfs_ptr as *const u32) as i32;
+                    let tfs_u16 = _mm_insert_epi16::<2>(_mm_cvtsi32_si128(tf01), tfs[2] as i32);
+                    let tfs_f32 = _mm_cvtepi32_ps(_mm_unpacklo_epi16(tfs_u16, zero));
+                    let result = _mm_div_ps(
+                        _mm_mul_ps(idf_k1p1_vec, tfs_f32),
+                        _mm_add_ps(tfs_f32, norms),
+                    );
+                    _mm_storel_epi64(scores_ptr as *mut __m128i, _mm_castps_si128(result));
+                    _mm_store_ss(scores_ptr.add(2), _mm_movehl_ps(result, result));
+                }
+                return;
+            }
+            // SAFETY: Caller invariants forwarded unchanged.
+            unsafe {
+                self.batch_score_with_prefetch_scalar_fallback(
+                    fieldnorm_ptr,
+                    doc_ids_ptr,
+                    tfs_ptr,
+                    scores_ptr,
+                    packed_lens,
+                );
+            }
+            return;
+        }
+
         if n == 0 {
             return;
         }
 
+        #[cfg(all(target_arch = "x86_64", any(feature = "simd", feature = "avx512")))]
+        if n >= 8 {
+            #[cfg(all(feature = "simd", target_feature = "avx2", not(miri)))]
+            {
+                #[cfg(not(feature = "avx512"))]
+                {
+                    // SAFETY: AVX2 is enabled statically at compile time; caller validated lengths.
+                    unsafe {
+                        self.batch_score_with_prefetch_avx2_raw(
+                            fieldnorm_ptr,
+                            doc_ids_ptr,
+                            tfs_ptr,
+                            scores_ptr,
+                            packed_lens,
+                        );
+                    }
+                    return;
+                }
+                #[cfg(feature = "avx512")]
+                if n < 16 {
+                    // SAFETY: AVX2 is enabled statically at compile time; caller validated lengths.
+                    unsafe {
+                        self.batch_score_with_prefetch_avx2_raw(
+                            fieldnorm_ptr,
+                            doc_ids_ptr,
+                            tfs_ptr,
+                            scores_ptr,
+                            packed_lens,
+                        );
+                    }
+                    return;
+                }
+            }
+
+            let caps = Self::prefetch_simd_caps_cached().load(std::sync::atomic::Ordering::Relaxed);
+            if caps == 0 {
+                // SAFETY: Caller invariants forwarded unchanged.
+                unsafe {
+                    self.batch_score_with_prefetch_init_and_dispatch(
+                        fieldnorm_ptr,
+                        doc_ids_ptr,
+                        tfs_ptr,
+                        scores_ptr,
+                        packed_lens,
+                    );
+                }
+                return;
+            }
+
+            #[cfg(feature = "avx512")]
+            if n >= 16 && (caps & 2) != 0 {
+                // SAFETY: AVX-512F support verified by runtime feature check; caller validated lengths.
+                unsafe {
+                    self.batch_score_with_prefetch_avx512_raw(
+                        fieldnorm_ptr,
+                        doc_ids_ptr,
+                        tfs_ptr,
+                        scores_ptr,
+                        packed_lens,
+                    );
+                }
+                return;
+            }
+
+            #[cfg(feature = "simd")]
+            if (caps & 1) != 0 {
+                // SAFETY: AVX2 support verified by runtime feature check; caller validated lengths.
+                unsafe {
+                    self.batch_score_with_prefetch_avx2_raw(
+                        fieldnorm_ptr,
+                        doc_ids_ptr,
+                        tfs_ptr,
+                        scores_ptr,
+                        packed_lens,
+                    );
+                }
+                return;
+            }
+
+            #[cfg(feature = "simd")]
+            {
+                // Non-AVX2 x86_64 fallback: SSE2 4-wide is always available.
+                // SAFETY: SSE2 is guaranteed on all x86_64 targets; caller validated lengths.
+                unsafe {
+                    self.batch_score_with_prefetch_sse2_raw(
+                        fieldnorm_ptr,
+                        doc_ids_ptr,
+                        tfs_ptr,
+                        scores_ptr,
+                        packed_lens,
+                    );
+                }
+                return;
+            }
+        }
+
+        // SAFETY: Caller invariants forwarded unchanged.
+        unsafe {
+            self.batch_score_with_prefetch_scalar_fallback(
+                fieldnorm_ptr,
+                doc_ids_ptr,
+                tfs_ptr,
+                scores_ptr,
+                packed_lens,
+            );
+        }
+    }
+
+    /// Out-of-line scalar fallback for `batch_score_with_prefetch_simd_dispatch`.
+    ///
+    /// # Safety
+    /// Caller must ensure all pointers are non-null, properly aligned, and valid for
+    /// `fieldnorm_len = (packed_lens >> 32)` (`fieldnorm_ptr`) and `n = (packed_lens as u32)`
+    /// (`doc_ids_ptr`, `tfs_ptr`, `scores_ptr`) elements.
+    #[inline(never)]
+    #[cold]
+    unsafe fn batch_score_with_prefetch_scalar_fallback(
+        &self,
+        fieldnorm_ptr: *const u8,
+        doc_ids_ptr: *const u32,
+        tfs_ptr: *const u16,
+        scores_ptr: *mut f32,
+        packed_lens: u64,
+    ) {
+        let n = (packed_lens as u32) as usize;
+        let fieldnorm_len = (packed_lens >> 32) as usize;
+        // SAFETY: Caller validated non-null aligned pointers for `fieldnorm_len` and `n` elements.
+        let (fieldnorm_bytes, doc_ids, tfs, scores) = unsafe {
+            (
+                std::slice::from_raw_parts(fieldnorm_ptr, fieldnorm_len),
+                std::slice::from_raw_parts(doc_ids_ptr, n),
+                std::slice::from_raw_parts(tfs_ptr, n),
+                std::slice::from_raw_parts_mut(scores_ptr, n),
+            )
+        };
+        self.batch_score_with_prefetch_scalar(fieldnorm_bytes, doc_ids, tfs, scores);
+    }
+
+    /// SSE2 vectorized scoring for indexed `doc_ids` — 4 postings per iteration.
+    #[cfg(all(test, target_arch = "x86_64", feature = "simd"))]
+    #[target_feature(enable = "sse2")]
+    // SAFETY: SSE2 is baseline on x86_64; caller validated slice lengths.
+    unsafe fn batch_score_with_prefetch_sse2(
+        &self,
+        fieldnorm_bytes: &[u8],
+        doc_ids: &[u32],
+        tfs: &[u16],
+        scores: &mut [f32],
+    ) {
+        let packed_lens = ((fieldnorm_bytes.len() as u64) << 32) | (doc_ids.len() as u64);
+        // SAFETY: Forward validated slices to the flat 6-register SSE2 kernel.
+        unsafe {
+            self.batch_score_with_prefetch_sse2_raw(
+                fieldnorm_bytes.as_ptr(),
+                doc_ids.as_ptr(),
+                tfs.as_ptr(),
+                scores.as_mut_ptr(),
+                packed_lens,
+            );
+        }
+    }
+
+    /// Flat 6-register-ABI SSE2 kernel (4 postings per iteration, baseline x86_64).
+    #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+    #[target_feature(enable = "sse2")]
+    #[inline(never)]
+    // SAFETY: SSE2 is baseline on x86_64; caller verified non-null aligned pointers for packed lengths.
+    unsafe fn batch_score_with_prefetch_sse2_raw(
+        &self,
+        fieldnorm_ptr: *const u8,
+        doc_ids_ptr: *const u32,
+        tfs_ptr: *const u16,
+        out_ptr: *mut f32,
+        packed_lens: u64,
+    ) {
+        use std::arch::x86_64::*;
+
+        let n = (packed_lens as u32) as usize;
+        let fieldnorm_len = (packed_lens >> 32) as usize;
+        // SAFETY: Caller verified all pointers are non-null, aligned, and valid for their lengths.
+        let (fieldnorm_bytes, doc_ids, tfs) = unsafe {
+            (
+                std::slice::from_raw_parts(fieldnorm_ptr, fieldnorm_len),
+                std::slice::from_raw_parts(doc_ids_ptr, n),
+                std::slice::from_raw_parts(tfs_ptr, n),
+            )
+        };
+        let idf_k1p1_vec = _mm_set1_ps(self.idf_k1p1);
+        let zero = _mm_setzero_si128();
+        let table = &self.norm_table;
+        let mut base = 0usize;
+
+        for ids in doc_ids.chunks_exact(4) {
+            let n0 = table[fieldnorm_bytes[ids[0] as usize] as usize];
+            let n1 = table[fieldnorm_bytes[ids[1] as usize] as usize];
+            let n2 = table[fieldnorm_bytes[ids[2] as usize] as usize];
+            let n3 = table[fieldnorm_bytes[ids[3] as usize] as usize];
+
+            // SAFETY: SSE2 is guaranteed on x86_64; `base + 4 <= n`.
+            unsafe {
+                let norms = _mm_setr_ps(n0, n1, n2, n3);
+                let tfs_u16 = _mm_loadl_epi64(tfs_ptr.add(base) as *const __m128i);
+                let tfs_i32 = _mm_unpacklo_epi16(tfs_u16, zero);
+                let tfs_f32 = _mm_cvtepi32_ps(tfs_i32);
+
+                let denom = _mm_add_ps(tfs_f32, norms);
+                let numer = _mm_mul_ps(idf_k1p1_vec, tfs_f32);
+                let result = _mm_div_ps(numer, denom);
+                _mm_storeu_ps(out_ptr.add(base), result);
+            }
+            base += 4;
+        }
+
+        if base < n {
+            // SAFETY: `base < n` and all raw SIMD stores to `out_ptr[0..base]` have completed.
+            let scores_tail =
+                unsafe { std::slice::from_raw_parts_mut(out_ptr.add(base), n - base) };
+            self.batch_score_with_prefetch_scalar_short(
+                fieldnorm_bytes,
+                &doc_ids[base..n],
+                &tfs[base..n],
+                scores_tail,
+            );
+        }
+    }
+
+    /// Short scalar loop (`n < 8`) without look-ahead prefetch overhead.
+    #[cfg(all(target_arch = "x86_64", any(feature = "simd", feature = "avx512")))]
+    #[inline]
+    fn batch_score_with_prefetch_scalar_short(
+        &self,
+        fieldnorm_bytes: &[u8],
+        doc_ids: &[u32],
+        tfs: &[u16],
+        scores: &mut [f32],
+    ) {
+        let n = doc_ids.len();
         let doc_ids = &doc_ids[..n];
         let tfs = &tfs[..n];
         let scores = &mut scores[..n];
-
-        #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
-        {
-            if crate::algorithms::simd_search::has_avx512f() {
-                // SAFETY: AVX-512F support verified by runtime feature check; slice lengths
-                // validated above (`doc_ids.len() == tfs.len() == scores.len() == n`).
-                unsafe {
-                    self.batch_score_with_prefetch_avx512(fieldnorm_bytes, doc_ids, tfs, scores, n);
-                }
-                return;
-            }
+        for i in 0..n {
+            let tf_f = tfs[i] as f32;
+            let len_norm = self.norm_table[fieldnorm_bytes[doc_ids[i] as usize] as usize];
+            scores[i] = self.idf_k1p1 * tf_f / (tf_f + len_norm);
         }
-
-        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
-        {
-            if crate::algorithms::simd_search::has_avx2() {
-                // SAFETY: AVX2 support verified by runtime feature check; slice lengths
-                // validated above (`doc_ids.len() == tfs.len() == scores.len() == n`).
-                unsafe {
-                    self.batch_score_with_prefetch_avx2(fieldnorm_bytes, doc_ids, tfs, scores, n);
-                }
-                return;
-            }
-        }
-
-        self.batch_score_with_prefetch_scalar(fieldnorm_bytes, doc_ids, tfs, scores, n);
     }
 
     /// Scalar fallback for `batch_score_with_prefetch` (handles remainders and non-SIMD targets).
@@ -359,8 +803,8 @@ impl<'a> Bm25BatchScorer<'a> {
         doc_ids: &[u32],
         tfs: &[u16],
         scores: &mut [f32],
-        n: usize,
     ) {
+        let n = doc_ids.len();
         let doc_ids = &doc_ids[..n];
         let tfs = &tfs[..n];
         let scores = &mut scores[..n];
@@ -383,29 +827,60 @@ impl<'a> Bm25BatchScorer<'a> {
     ///
     /// # Safety
     /// Caller must ensure `avx512f` is supported on the current CPU and that
-    /// `doc_ids.len() == n`, `tfs.len() == n`, and `scores.len() >= n`.
-    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    /// `tfs.len() >= doc_ids.len()` and `scores.len() >= doc_ids.len()`.
+    #[cfg(all(test, target_arch = "x86_64", feature = "avx512"))]
     #[target_feature(enable = "avx512f")]
-    // SAFETY: Caller verified `avx512f` runtime feature support and slice lengths `>= n`.
+    // SAFETY: Caller verified `avx512f` runtime feature support and slice lengths.
     unsafe fn batch_score_with_prefetch_avx512(
         &self,
         fieldnorm_bytes: &[u8],
         doc_ids: &[u32],
         tfs: &[u16],
         scores: &mut [f32],
-        n: usize,
+    ) {
+        let packed_lens = ((fieldnorm_bytes.len() as u64) << 32) | (doc_ids.len() as u64);
+        // SAFETY: Forward validated slices to the flat 6-register AVX-512 kernel.
+        unsafe {
+            self.batch_score_with_prefetch_avx512_raw(
+                fieldnorm_bytes.as_ptr(),
+                doc_ids.as_ptr(),
+                tfs.as_ptr(),
+                scores.as_mut_ptr(),
+                packed_lens,
+            );
+        }
+    }
+
+    /// Flat 6-register-ABI AVX-512 kernel (tail-called directly from `batch_score_with_prefetch_simd_dispatch`).
+    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    #[target_feature(enable = "avx512f")]
+    #[inline(never)]
+    // SAFETY: Caller verified `avx512f` support and non-null aligned pointers for packed lengths.
+    unsafe fn batch_score_with_prefetch_avx512_raw(
+        &self,
+        fieldnorm_ptr: *const u8,
+        doc_ids_ptr: *const u32,
+        tfs_ptr: *const u16,
+        out_ptr: *mut f32,
+        packed_lens: u64,
     ) {
         use std::arch::x86_64::*;
 
+        let n = (packed_lens as u32) as usize;
+        let fieldnorm_len = (packed_lens >> 32) as usize;
+        // SAFETY: Caller verified all pointers are non-null, aligned, and valid for their lengths.
+        let (fieldnorm_bytes, doc_ids, tfs) = unsafe {
+            (
+                std::slice::from_raw_parts(fieldnorm_ptr, fieldnorm_len),
+                std::slice::from_raw_parts(doc_ids_ptr, n),
+                std::slice::from_raw_parts(tfs_ptr, n),
+            )
+        };
         let idf_k1p1_vec = _mm512_set1_ps(self.idf_k1p1);
         let table = &self.norm_table;
-        let tfs_ptr = tfs.as_ptr();
-        let out_ptr = scores.as_mut_ptr();
-        let chunks = n / 16;
+        let mut base = 0usize;
 
-        for chunk in 0..chunks {
-            let base = chunk * 16;
-            let ids = &doc_ids[base..base + 16];
+        for ids in doc_ids.chunks_exact(16) {
             let n0 = table[fieldnorm_bytes[ids[0] as usize] as usize];
             let n1 = table[fieldnorm_bytes[ids[1] as usize] as usize];
             let n2 = table[fieldnorm_bytes[ids[2] as usize] as usize];
@@ -424,7 +899,7 @@ impl<'a> Bm25BatchScorer<'a> {
             let n15 = table[fieldnorm_bytes[ids[15] as usize] as usize];
 
             // SAFETY: AVX-512F guaranteed by #[target_feature(enable = "avx512f")];
-            // `base + 16 <= n == tfs.len() <= scores.len()`.
+            // `base + 16 <= n <= tfs.len()` and `base + 16 <= n <= scores.len()`.
             unsafe {
                 let norms = _mm512_setr_ps(
                     n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, n14, n15,
@@ -438,16 +913,34 @@ impl<'a> Bm25BatchScorer<'a> {
                 let result = _mm512_div_ps(numer, denom);
                 _mm512_storeu_ps(out_ptr.add(base), result);
             }
+            base += 16;
         }
 
-        let rem_base = chunks * 16;
+        let rem_base = base;
         if rem_base < n {
-            self.batch_score_with_prefetch_scalar(
+            let rem = n - rem_base;
+            #[cfg(feature = "simd")]
+            if rem >= 8 && crate::algorithms::simd_search::has_avx2() {
+                // SAFETY: AVX2 support verified by runtime feature check; `rem_base + rem == n`,
+                // so `packed_lens - rem_base as u64` updates only the low 32-bit `n` field to `rem`.
+                unsafe {
+                    self.batch_score_with_prefetch_avx2_raw(
+                        fieldnorm_ptr,
+                        doc_ids_ptr.add(rem_base),
+                        tfs_ptr.add(rem_base),
+                        out_ptr.add(rem_base),
+                        packed_lens - rem_base as u64,
+                    );
+                }
+                return;
+            }
+            // SAFETY: `rem_base + rem == n` and all raw SIMD stores to `out_ptr[0..rem_base]` have completed.
+            let scores_tail = unsafe { std::slice::from_raw_parts_mut(out_ptr.add(rem_base), rem) };
+            self.batch_score_with_prefetch_scalar_short(
                 fieldnorm_bytes,
                 &doc_ids[rem_base..n],
                 &tfs[rem_base..n],
-                &mut scores[rem_base..n],
-                n - rem_base,
+                scores_tail,
             );
         }
     }
@@ -461,29 +954,60 @@ impl<'a> Bm25BatchScorer<'a> {
     ///
     /// # Safety
     /// Caller must ensure `avx2` is supported on the current CPU and that
-    /// `doc_ids.len() == n`, `tfs.len() == n`, and `scores.len() >= n`.
-    #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+    /// `tfs.len() >= doc_ids.len()` and `scores.len() >= doc_ids.len()`.
+    #[cfg(all(test, target_arch = "x86_64", feature = "simd"))]
     #[target_feature(enable = "avx2")]
-    // SAFETY: Caller verified `avx2` runtime feature support and slice lengths `>= n`.
+    // SAFETY: Caller verified `avx2` runtime feature support and slice lengths.
     unsafe fn batch_score_with_prefetch_avx2(
         &self,
         fieldnorm_bytes: &[u8],
         doc_ids: &[u32],
         tfs: &[u16],
         scores: &mut [f32],
-        n: usize,
+    ) {
+        let packed_lens = ((fieldnorm_bytes.len() as u64) << 32) | (doc_ids.len() as u64);
+        // SAFETY: Forward validated slices to the flat 6-register AVX2 kernel.
+        unsafe {
+            self.batch_score_with_prefetch_avx2_raw(
+                fieldnorm_bytes.as_ptr(),
+                doc_ids.as_ptr(),
+                tfs.as_ptr(),
+                scores.as_mut_ptr(),
+                packed_lens,
+            );
+        }
+    }
+
+    /// Flat 6-register-ABI AVX2 kernel (tail-called directly from `batch_score_with_prefetch_simd_dispatch`).
+    #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+    #[target_feature(enable = "avx2")]
+    #[inline(never)]
+    // SAFETY: Caller verified `avx2` support and non-null aligned pointers for packed lengths.
+    unsafe fn batch_score_with_prefetch_avx2_raw(
+        &self,
+        fieldnorm_ptr: *const u8,
+        doc_ids_ptr: *const u32,
+        tfs_ptr: *const u16,
+        out_ptr: *mut f32,
+        packed_lens: u64,
     ) {
         use std::arch::x86_64::*;
 
+        let n = (packed_lens as u32) as usize;
+        let fieldnorm_len = (packed_lens >> 32) as usize;
+        // SAFETY: Caller verified all pointers are non-null, aligned, and valid for their lengths.
+        let (fieldnorm_bytes, doc_ids, tfs) = unsafe {
+            (
+                std::slice::from_raw_parts(fieldnorm_ptr, fieldnorm_len),
+                std::slice::from_raw_parts(doc_ids_ptr, n),
+                std::slice::from_raw_parts(tfs_ptr, n),
+            )
+        };
         let idf_k1p1_vec = _mm256_set1_ps(self.idf_k1p1);
         let table = &self.norm_table;
-        let tfs_ptr = tfs.as_ptr();
-        let out_ptr = scores.as_mut_ptr();
-        let chunks = n / 8;
+        let mut base = 0usize;
 
-        for chunk in 0..chunks {
-            let base = chunk * 8;
-            let ids = &doc_ids[base..base + 8];
+        for ids in doc_ids.chunks_exact(8) {
             let n0 = table[fieldnorm_bytes[ids[0] as usize] as usize];
             let n1 = table[fieldnorm_bytes[ids[1] as usize] as usize];
             let n2 = table[fieldnorm_bytes[ids[2] as usize] as usize];
@@ -494,7 +1018,7 @@ impl<'a> Bm25BatchScorer<'a> {
             let n7 = table[fieldnorm_bytes[ids[7] as usize] as usize];
 
             // SAFETY: AVX2 guaranteed by #[target_feature(enable = "avx2")];
-            // `base + 8 <= n == tfs.len() <= scores.len()`.
+            // `base + 8 <= n <= tfs.len()` and `base + 8 <= n <= scores.len()`.
             unsafe {
                 let norms = _mm256_setr_ps(n0, n1, n2, n3, n4, n5, n6, n7);
 
@@ -507,16 +1031,19 @@ impl<'a> Bm25BatchScorer<'a> {
                 let result = _mm256_div_ps(numer, denom);
                 _mm256_storeu_ps(out_ptr.add(base), result);
             }
+            base += 8;
         }
 
-        let rem_base = chunks * 8;
+        let rem_base = base;
         if rem_base < n {
-            self.batch_score_with_prefetch_scalar(
+            // SAFETY: `rem_base < n` and all raw SIMD stores to `out_ptr[0..rem_base]` have completed.
+            let scores_tail =
+                unsafe { std::slice::from_raw_parts_mut(out_ptr.add(rem_base), n - rem_base) };
+            self.batch_score_with_prefetch_scalar_short(
                 fieldnorm_bytes,
                 &doc_ids[rem_base..n],
                 &tfs[rem_base..n],
-                &mut scores[rem_base..n],
-                n - rem_base,
+                scores_tail,
             );
         }
     }
@@ -1117,10 +1644,11 @@ mod tests {
         for &fn_len in &[1usize, 2, 3, 4, 5, 512] {
             let norms: Vec<u8> = (0..fn_len as u32).map(|i| (i * 53 % 256) as u8).collect();
             let sizes: &[usize] = if cfg!(miri) || fn_len < 16 {
-                &[0, 1, 7, 8, 9, 16, 17]
+                &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17]
             } else {
                 &[
-                    0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 63, 64, 65, 127, 128, 129, 300,
+                    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 63, 64, 65, 127, 128, 129,
+                    300,
                 ]
             };
             for &n in sizes {
@@ -1200,5 +1728,197 @@ mod tests {
         let tfs = vec![1u16; 8];
         let mut scores = vec![0.0f32; 8];
         scorer.batch_score_with_prefetch(&norms, &doc_ids, &tfs, &mut scores);
+    }
+
+    #[test]
+    #[cfg(all(target_arch = "x86_64", any(feature = "simd", feature = "avx512")))]
+    fn test_t37_r1_prefetch_simd_kernels_bit_identical() {
+        let (norm_table, idf, k1) = make_test_scorer();
+        let scorer = Bm25BatchScorer::new(&norm_table, idf, k1);
+        let norms: Vec<u8> = (0..300u32).map(|i| (i * 53 % 256) as u8).collect();
+        let mut scalar_checked = 0usize;
+        let mut sse2_checked = 0usize;
+        let mut avx2_checked = 0usize;
+        let mut avx512_checked = 0usize;
+
+        #[cfg(feature = "simd")]
+        let run_avx2 = cfg!(target_feature = "avx2")
+            || (!cfg!(miri) && std::arch::is_x86_feature_detected!("avx2"));
+        #[cfg(feature = "avx512")]
+        let run_avx512 = cfg!(target_feature = "avx512f")
+            || (!cfg!(miri) && std::arch::is_x86_feature_detected!("avx512f"));
+
+        for n in (0..=40usize).chain([47, 48, 49, 63, 64, 65, 100]) {
+            let doc_ids: Vec<u32> = (0..n as u32).map(|i| (i * 11 + 7) % 300).collect();
+            let tfs: Vec<u16> = (0..n as u16)
+                .map(|i| match i % 7 {
+                    0 => 0,
+                    1 => 1,
+                    2 => u16::MAX,
+                    3 => 2,
+                    _ => 3 + i * 37,
+                })
+                .collect();
+
+            {
+                let mut out = vec![-7.0f32; n + 3];
+                scorer.batch_score_with_prefetch_scalar(&norms, &doc_ids, &tfs, &mut out);
+                for i in 0..n {
+                    let want = scorer.score(norms[doc_ids[i] as usize], tfs[i]);
+                    assert_eq!(
+                        out[i].to_bits(),
+                        want.to_bits(),
+                        "prefetch_scalar n={n} i={i}"
+                    );
+                    scalar_checked += 1;
+                }
+                assert_eq!(&out[n..], &[-7.0f32; 3], "prefetch_scalar n={n} slack");
+            }
+
+            #[cfg(feature = "simd")]
+            {
+                let mut out = vec![-7.0f32; n + 3];
+                // SAFETY: SSE2 is baseline on all x86_64 targets (including Miri);
+                // `doc_ids.len() == tfs.len() == n` and `out.len() == n + 3 >= n`.
+                unsafe {
+                    scorer.batch_score_with_prefetch_sse2(&norms, &doc_ids, &tfs, &mut out);
+                }
+                for i in 0..n {
+                    let want = scorer.score(norms[doc_ids[i] as usize], tfs[i]);
+                    assert_eq!(
+                        out[i].to_bits(),
+                        want.to_bits(),
+                        "prefetch_sse2 n={n} i={i}"
+                    );
+                    sse2_checked += 1;
+                }
+                assert_eq!(&out[n..], &[-7.0f32; 3], "prefetch_sse2 n={n} slack");
+            }
+
+            #[cfg(feature = "simd")]
+            if run_avx2 {
+                let mut out = vec![-7.0f32; n + 3];
+                // SAFETY: AVX2 is guaranteed by compile-time target_feature or runtime CPU check;
+                // `doc_ids.len() == tfs.len() == n` and `out.len() == n + 3 >= n`.
+                unsafe {
+                    scorer.batch_score_with_prefetch_avx2(&norms, &doc_ids, &tfs, &mut out);
+                }
+                for i in 0..n {
+                    let want = scorer.score(norms[doc_ids[i] as usize], tfs[i]);
+                    assert_eq!(
+                        out[i].to_bits(),
+                        want.to_bits(),
+                        "prefetch_avx2 n={n} i={i}"
+                    );
+                    avx2_checked += 1;
+                }
+                assert_eq!(&out[n..], &[-7.0f32; 3], "prefetch_avx2 n={n} slack");
+            }
+
+            #[cfg(feature = "avx512")]
+            if run_avx512 {
+                let mut out = vec![-7.0f32; n + 3];
+                // SAFETY: AVX-512F is guaranteed by compile-time target_feature or runtime CPU check;
+                // `doc_ids.len() == tfs.len() == n` and `out.len() == n + 3 >= n`.
+                unsafe {
+                    scorer.batch_score_with_prefetch_avx512(&norms, &doc_ids, &tfs, &mut out);
+                }
+                for i in 0..n {
+                    let want = scorer.score(norms[doc_ids[i] as usize], tfs[i]);
+                    assert_eq!(
+                        out[i].to_bits(),
+                        want.to_bits(),
+                        "prefetch_avx512 n={n} i={i}"
+                    );
+                    avx512_checked += 1;
+                }
+                assert_eq!(&out[n..], &[-7.0f32; 3], "prefetch_avx512 n={n} slack");
+            }
+        }
+
+        assert_eq!(scalar_checked, 1256);
+        #[cfg(feature = "simd")]
+        assert_eq!(sse2_checked, 1256);
+        #[cfg(feature = "simd")]
+        if cfg!(target_feature = "avx2") {
+            assert_eq!(avx2_checked, 1256);
+        }
+        #[cfg(feature = "avx512")]
+        if cfg!(target_feature = "avx512f") {
+            assert_eq!(avx512_checked, 1256);
+        }
+        let _ = (scalar_checked, sse2_checked, avx2_checked, avx512_checked);
+    }
+
+    #[test]
+    #[cfg(all(target_arch = "x86_64", any(feature = "simd", feature = "avx512")))]
+    fn test_t37_r1_batch_score_simd_kernels_bit_identical() {
+        let (norm_table, idf, k1) = make_test_scorer();
+        let scorer = Bm25BatchScorer::new(&norm_table, idf, k1);
+        let mut avx2_checked = 0usize;
+        let mut avx512_checked = 0usize;
+
+        #[cfg(feature = "simd")]
+        let run_avx2 = cfg!(target_feature = "avx2")
+            || (!cfg!(miri) && std::arch::is_x86_feature_detected!("avx2"));
+        // Miri does not implement `llvm.x86.avx512.gather.dps.512` (`_mm512_i32gather_ps`),
+        // so `batch_score_avx512` can only execute natively on AVX-512F hardware.
+        #[cfg(feature = "avx512")]
+        let run_avx512 = !cfg!(miri) && std::arch::is_x86_feature_detected!("avx512f");
+
+        for n in (0..=40usize).chain([47, 48, 49, 63, 64, 65, 100]) {
+            let fieldnorm_bytes: Vec<u8> = (0..n as u32).map(|i| (i * 53 % 256) as u8).collect();
+            let tfs: Vec<u16> = (0..n as u16)
+                .map(|i| match i % 7 {
+                    0 => 0,
+                    1 => 1,
+                    2 => u16::MAX,
+                    3 => 2,
+                    _ => 3 + i * 37,
+                })
+                .collect();
+
+            #[cfg(feature = "simd")]
+            if run_avx2 {
+                let mut out = vec![-7.0f32; n + 3];
+                // SAFETY: AVX2 is guaranteed by compile-time target_feature or runtime CPU check;
+                // `fieldnorm_bytes.len() == tfs.len() == n` and `out.len() == n + 3 >= n`.
+                unsafe {
+                    scorer.batch_score_avx2(&fieldnorm_bytes, &tfs, &mut out, n);
+                }
+                for i in 0..n {
+                    let want = scorer.score(fieldnorm_bytes[i], tfs[i]);
+                    assert_eq!(out[i].to_bits(), want.to_bits(), "batch_avx2 n={n} i={i}");
+                    avx2_checked += 1;
+                }
+                assert_eq!(&out[n..], &[-7.0f32; 3], "batch_avx2 n={n} slack");
+            }
+
+            #[cfg(feature = "avx512")]
+            if run_avx512 {
+                let mut out = vec![-7.0f32; n + 3];
+                // SAFETY: AVX-512F is guaranteed by compile-time target_feature or runtime CPU check;
+                // `fieldnorm_bytes.len() == tfs.len() == n` and `out.len() == n + 3 >= n`.
+                unsafe {
+                    scorer.batch_score_avx512(&fieldnorm_bytes, &tfs, &mut out, n);
+                }
+                for i in 0..n {
+                    let want = scorer.score(fieldnorm_bytes[i], tfs[i]);
+                    assert_eq!(out[i].to_bits(), want.to_bits(), "batch_avx512 n={n} i={i}");
+                    avx512_checked += 1;
+                }
+                assert_eq!(&out[n..], &[-7.0f32; 3], "batch_avx512 n={n} slack");
+            }
+        }
+
+        #[cfg(feature = "simd")]
+        if cfg!(target_feature = "avx2") {
+            assert_eq!(avx2_checked, 1256);
+        }
+        #[cfg(feature = "avx512")]
+        if !cfg!(miri) && std::arch::is_x86_feature_detected!("avx512f") {
+            assert_eq!(avx512_checked, 1256);
+        }
+        let _ = (avx2_checked, avx512_checked);
     }
 }
