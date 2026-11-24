@@ -898,9 +898,16 @@ impl GroupVarint {
             let alloc_cap = count.min(data.len());
             if std::arch::is_x86_feature_detected!("ssse3") && alloc_cap == count && count >= 4 {
                 let mut values = Vec::with_capacity(count);
-                // SAFETY: SSSE3 is available and `values` has capacity `count`.
-                let (mut pos, decoded, mut acc) =
-                    unsafe { Self::decode_groups_deltas_ssse3(data, count, values.as_mut_ptr()) };
+                let (mut pos, decoded, mut acc) = if std::arch::is_x86_feature_detected!("popcnt")
+                {
+                    // SAFETY: SSSE3 and POPCNT are available and `values` has capacity `count`.
+                    unsafe {
+                        Self::decode_groups_deltas_ssse3_popcnt(data, count, values.as_mut_ptr())
+                    }
+                } else {
+                    // SAFETY: SSSE3 is available and `values` has capacity `count`.
+                    unsafe { Self::decode_groups_deltas_ssse3(data, count, values.as_mut_ptr()) }
+                };
                 // SAFETY: `decoded <= count == values.capacity()` elements were initialized.
                 unsafe {
                     values.set_len(decoded);
@@ -961,9 +968,13 @@ impl GroupVarint {
         #[cfg(target_arch = "x86_64")]
         {
             if std::arch::is_x86_feature_detected!("ssse3") && alloc_cap == count && count >= 4 {
-                // SAFETY: SSSE3 is available and `values` has capacity `count`.
-                let (new_pos, decoded) =
-                    unsafe { Self::decode_groups_ssse3(data, count, values.as_mut_ptr()) };
+                let (new_pos, decoded) = if std::arch::is_x86_feature_detected!("popcnt") {
+                    // SAFETY: SSSE3 and POPCNT are available and `values` has capacity `count`.
+                    unsafe { Self::decode_groups_ssse3_popcnt(data, count, values.as_mut_ptr()) }
+                } else {
+                    // SAFETY: SSSE3 is available and `values` has capacity `count`.
+                    unsafe { Self::decode_groups_ssse3(data, count, values.as_mut_ptr()) }
+                };
                 // SAFETY: `decoded <= count == values.capacity()` elements were initialized.
                 unsafe {
                     values.set_len(decoded);
@@ -1009,7 +1020,8 @@ impl GroupVarint {
         values
     }
 
-    /// SSSE3 GroupVarint quad decoder using `SHUFFLE_TABLE` and `LENGTH_TABLE`.
+    /// SSSE3 GroupVarint quad decoder using `SHUFFLE_TABLE` and `LENGTH_TABLE`
+    /// (fallback for x86_64 CPUs with SSSE3 but without hardware POPCNT).
     ///
     /// # Safety
     ///
@@ -1044,7 +1056,50 @@ impl GroupVarint {
         (pos, out_idx)
     }
 
-    /// SSSE3 GroupVarint quad decoder with fused prefix-sum reconstruction.
+    /// SSSE3 + POPCNT GroupVarint quad decoder: computes group byte advance via
+    /// `5 + popcnt(ctrl) + popcnt(ctrl & 0xAA)` instead of an L1 `LENGTH_TABLE` load
+    /// on the loop-carried `pos` dependency chain.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure SSSE3 and POPCNT are available and `out_ptr` has capacity for
+    /// at least `limit` `u32`s.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "ssse3,popcnt")]
+    unsafe fn decode_groups_ssse3_popcnt(
+        data: &[u8],
+        limit: usize,
+        out_ptr: *mut u32,
+    ) -> (usize, usize) {
+        use std::arch::x86_64::*;
+
+        let data_ptr = data.as_ptr();
+        let data_len = data.len();
+        let mut pos = 0usize;
+        let mut out_idx = 0usize;
+
+        while out_idx + 4 <= limit && pos + 17 <= data_len {
+            // SAFETY: `pos + 17 <= data_len` guarantees 1 control byte at `pos` and 16 readable
+            // payload bytes starting at `pos + 1`.
+            let ctrl = unsafe { *data_ptr.add(pos) as usize };
+            // SAFETY: `pos + 1 + 16 <= data_len` checked by loop guard.
+            let chunk = unsafe { _mm_loadu_si128(data_ptr.add(pos + 1) as *const __m128i) };
+            // SAFETY: `ctrl < 256` is in-bounds for `SHUFFLE_TABLE`.
+            let mask = unsafe { _mm_loadu_si128(SHUFFLE_TABLE[ctrl].as_ptr() as *const __m128i) };
+            let expanded = _mm_shuffle_epi8(chunk, mask);
+            // SAFETY: `out_idx + 4 <= limit` guarantees 4 `u32`s fit at `out_ptr.add(out_idx)`.
+            unsafe {
+                _mm_storeu_si128(out_ptr.add(out_idx) as *mut __m128i, expanded);
+            }
+            pos += 5 + ctrl.count_ones() as usize + (ctrl & 0xAA).count_ones() as usize;
+            out_idx += 4;
+        }
+
+        (pos, out_idx)
+    }
+
+    /// SSSE3 GroupVarint quad decoder with fused prefix-sum reconstruction
+    /// (fallback for x86_64 CPUs with SSSE3 but without hardware POPCNT).
     ///
     /// # Safety
     ///
@@ -1082,6 +1137,54 @@ impl GroupVarint {
                 _mm_storeu_si128(out_ptr.add(out_idx) as *mut __m128i, sum);
             }
             pos += 1 + LENGTH_TABLE[ctrl] as usize;
+            out_idx += 4;
+        }
+
+        let acc = _mm_cvtsi128_si32(carry) as u32;
+        (pos, out_idx, acc)
+    }
+
+    /// SSSE3 + POPCNT GroupVarint quad decoder with fused prefix-sum reconstruction:
+    /// computes group byte advance via `5 + popcnt(ctrl) + popcnt(ctrl & 0xAA)` instead of
+    /// an L1 `LENGTH_TABLE` load on the loop-carried `pos` dependency chain.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure SSSE3 and POPCNT are available and `out_ptr` has capacity for
+    /// at least `limit` `u32`s.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "ssse3,popcnt")]
+    unsafe fn decode_groups_deltas_ssse3_popcnt(
+        data: &[u8],
+        limit: usize,
+        out_ptr: *mut u32,
+    ) -> (usize, usize, u32) {
+        use std::arch::x86_64::*;
+
+        let data_ptr = data.as_ptr();
+        let data_len = data.len();
+        let mut pos = 0usize;
+        let mut out_idx = 0usize;
+        let mut carry = _mm_setzero_si128();
+
+        while out_idx + 4 <= limit && pos + 17 <= data_len {
+            // SAFETY: `pos + 17 <= data_len` guarantees 1 control byte at `pos` and 16 readable
+            // payload bytes starting at `pos + 1`.
+            let ctrl = unsafe { *data_ptr.add(pos) as usize };
+            // SAFETY: `pos + 1 + 16 <= data_len` checked by loop guard.
+            let chunk = unsafe { _mm_loadu_si128(data_ptr.add(pos + 1) as *const __m128i) };
+            // SAFETY: `ctrl < 256` is in-bounds for `SHUFFLE_TABLE`.
+            let mask = unsafe { _mm_loadu_si128(SHUFFLE_TABLE[ctrl].as_ptr() as *const __m128i) };
+            let expanded = _mm_shuffle_epi8(chunk, mask);
+            let s1 = _mm_add_epi32(expanded, _mm_slli_si128(expanded, 4));
+            let s2 = _mm_add_epi32(s1, _mm_slli_si128(s1, 8));
+            let sum = _mm_add_epi32(s2, carry);
+            carry = _mm_shuffle_epi32(sum, 0xFF);
+            // SAFETY: `out_idx + 4 <= limit` guarantees 4 `u32`s fit at `out_ptr.add(out_idx)`.
+            unsafe {
+                _mm_storeu_si128(out_ptr.add(out_idx) as *mut __m128i, sum);
+            }
+            pos += 5 + ctrl.count_ones() as usize + (ctrl & 0xAA).count_ones() as usize;
             out_idx += 4;
         }
 
@@ -1587,6 +1690,88 @@ mod tests {
             let dec_n = StreamVByte::decode_into(&enc, n, &mut out);
             assert_eq!(dec_n, n);
             assert_eq!(out, input);
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn test_v2_group_varint_len_formula_matches_table() {
+        for ctrl in 0u8..=255 {
+            let formula = 5 + ctrl.count_ones() as usize + (ctrl & 0xAA).count_ones() as usize;
+            assert_eq!(
+                formula,
+                1 + LENGTH_TABLE[ctrl as usize] as usize,
+                "ctrl={ctrl:#04x}"
+            );
+        }
+
+        // Verify SSSE3+POPCNT and SSSE3-only kernels produce identical `(pos, decoded, acc)`
+        // and output elements across all 256 control bytes plus tail lengths.
+        if std::arch::is_x86_feature_detected!("ssse3")
+            && std::arch::is_x86_feature_detected!("popcnt")
+        {
+            let mut raw_values = Vec::with_capacity(256 * 4 + 3);
+            for ctrl in 0u16..256 {
+                for k in 0..4 {
+                    let len = ((ctrl >> (k * 2)) & 0x03) + 1;
+                    let v = match len {
+                        1 => (ctrl as u32 & 0x7F) + 1,
+                        2 => 0x0200 + ctrl as u32,
+                        3 => 0x0002_0000 + ctrl as u32 * 13,
+                        _ => 0x0200_0000 + ctrl as u32 * 29,
+                    };
+                    raw_values.push(v);
+                }
+            }
+            raw_values.extend_from_slice(&[7, 500, 90_000]);
+
+            let enc_raw = GroupVarint::encode_raw(&raw_values);
+            let mut out_tbl = vec![0u32; raw_values.len()];
+            let mut out_pop = vec![0u32; raw_values.len()];
+            // SAFETY: SSSE3 and POPCNT checked above; output buffers have capacity `raw_values.len()`.
+            let r_tbl = unsafe {
+                GroupVarint::decode_groups_ssse3(&enc_raw, raw_values.len(), out_tbl.as_mut_ptr())
+            };
+            // SAFETY: SSSE3 and POPCNT checked above; output buffers have capacity `raw_values.len()`.
+            let r_pop = unsafe {
+                GroupVarint::decode_groups_ssse3_popcnt(
+                    &enc_raw,
+                    raw_values.len(),
+                    out_pop.as_mut_ptr(),
+                )
+            };
+            assert_eq!(r_tbl, r_pop);
+            assert_eq!(out_tbl, out_pop);
+            assert_eq!(GroupVarint::decode_raw(&enc_raw, raw_values.len()), raw_values);
+
+            let mut sorted = Vec::with_capacity(raw_values.len());
+            let mut acc = 0u32;
+            for &d in &raw_values {
+                acc = acc.wrapping_add(d);
+                sorted.push(acc);
+            }
+            let enc_deltas = GroupVarint::encode_deltas(&sorted);
+            let mut d_tbl = vec![0u32; sorted.len()];
+            let mut d_pop = vec![0u32; sorted.len()];
+            // SAFETY: SSSE3 and POPCNT checked above; output buffers have capacity `sorted.len()`.
+            let dr_tbl = unsafe {
+                GroupVarint::decode_groups_deltas_ssse3(
+                    &enc_deltas,
+                    sorted.len(),
+                    d_tbl.as_mut_ptr(),
+                )
+            };
+            // SAFETY: SSSE3 and POPCNT checked above; output buffers have capacity `sorted.len()`.
+            let dr_pop = unsafe {
+                GroupVarint::decode_groups_deltas_ssse3_popcnt(
+                    &enc_deltas,
+                    sorted.len(),
+                    d_pop.as_mut_ptr(),
+                )
+            };
+            assert_eq!(dr_tbl, dr_pop);
+            assert_eq!(d_tbl, d_pop);
+            assert_eq!(GroupVarint::decode_deltas(&enc_deltas, sorted.len()), sorted);
         }
     }
 }
