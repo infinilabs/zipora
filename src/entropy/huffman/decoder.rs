@@ -1,6 +1,9 @@
 use super::tree::{HuffmanNode, HuffmanTree};
 use crate::error::{Result, ZiporaError};
-use std::sync::OnceLock;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicUsize, Ordering},
+};
 
 /// Bit stream reader for Huffman decoding
 #[derive(Debug)]
@@ -162,10 +165,20 @@ struct FastDecEntry2 {
     sym1: u8,
 }
 
-/// Minimum `output_length` at which `HuffmanDecoder` lazily materializes `fast_lut2`.
-/// Shorter one-shot messages skip the 8 KiB double-symbol table build and still benefit
-/// from the 5-way branchless 64-bit refill loop over `fast_lut`.
-const FAST_LUT2_MIN_OUTPUT: usize = 2048;
+/// Minimum `output_length` at which a single (one-shot) `decode` call lazily builds
+/// `fast_lut2` (~4.5 us build cost). Shorter one-shot calls stay on the 4 KiB
+/// 1-symbol `fast_lut` 5-way branchless loop instead of paying a build cost they
+/// cannot earn back in one block.
+const FAST_LUT2_ONCE_MIN_OUTPUT: usize = 8192;
+
+/// Cumulative bytes already decoded (in medium calls) before a reused `HuffmanDecoder`
+/// promotes to `fast_lut2`. Reused decoders pay the build cost once and earn it back
+/// across subsequent calls.
+const FAST_LUT2_REUSE_MIN_BYTES: usize = 4096;
+
+/// Minimum `output_length` of a call that participates in reuse tracking / promotion.
+/// Tiny repeated decodes (e.g. 64 B) avoid both atomic tracking and `fast_lut2` build.
+const FAST_LUT2_REUSE_MIN_CALL_OUTPUT: usize = 512;
 
 fn build_fast_lut2(
     single: &[FastDecEntry; FAST_LUT_SIZE],
@@ -215,6 +228,9 @@ pub struct HuffmanDecoder {
     can_pair: bool,
     /// Lazily materialized 2-symbol decode LUT (decode-side only, `OnceLock` keeps `Send + Sync`).
     fast_lut2: OnceLock<Option<Box<[FastDecEntry2; FAST_LUT_SIZE]>>>,
+    /// Cumulative bytes decoded in medium calls before `fast_lut2` is built.
+    /// Never touched once `fast_lut2` is initialized, so steady-state decode does zero RMWs.
+    decoded_bytes: AtomicUsize,
 }
 
 impl HuffmanDecoder {
@@ -236,6 +252,7 @@ impl HuffmanDecoder {
             fast_lut,
             can_pair,
             fast_lut2: OnceLock::new(),
+            decoded_bytes: AtomicUsize::new(0),
         }
     }
 
@@ -394,12 +411,24 @@ impl HuffmanDecoder {
 
         let lut2_opt = if !self.can_pair {
             None
-        } else if output_length >= FAST_LUT2_MIN_OUTPUT {
+        } else if let Some(cached) = self.fast_lut2.get() {
+            cached.as_deref()
+        } else if output_length >= FAST_LUT2_ONCE_MIN_OUTPUT {
             self.fast_lut2
                 .get_or_init(|| build_fast_lut2(&self.fast_lut))
                 .as_deref()
+        } else if output_length >= FAST_LUT2_REUSE_MIN_CALL_OUTPUT {
+            if self.decoded_bytes.load(Ordering::Relaxed) >= FAST_LUT2_REUSE_MIN_BYTES {
+                self.fast_lut2
+                    .get_or_init(|| build_fast_lut2(&self.fast_lut))
+                    .as_deref()
+            } else {
+                self.decoded_bytes
+                    .fetch_add(output_length, Ordering::Relaxed);
+                None
+            }
         } else {
-            self.fast_lut2.get().and_then(|o| o.as_deref())
+            None
         };
 
         if let Some(lut2) = lut2_opt {
@@ -763,5 +792,75 @@ mod tests {
                 trunc_enc.len()
             );
         }
+    }
+
+    #[test]
+    fn test_t35_r1_fast_lut2_oneshot_and_reuse_gating() {
+        let sample = b"the quick brown fox jumps over the lazy dog; zipora huffman o0! ";
+        let encoder = HuffmanEncoder::new(sample).unwrap();
+
+        // One-shot medium decodes (< FAST_LUT2_ONCE_MIN_OUTPUT) must NOT build fast_lut2.
+        for &n in &[512usize, 2048, 3000, 4096] {
+            let input: Vec<u8> = sample.iter().copied().cycle().take(n).collect();
+            let encoded = encoder.encode(&input).unwrap();
+            let decoder = HuffmanDecoder::new(encoder.tree().clone());
+            assert!(decoder.can_pair);
+            assert_eq!(decoder.decode(&encoded, n).unwrap(), input);
+            assert!(
+                decoder.fast_lut2.get().is_none(),
+                "one-shot decode of {n} B should skip fast_lut2 build"
+            );
+            assert_eq!(decoder.decoded_bytes.load(Ordering::Relaxed), n);
+        }
+
+        // One-shot large decode (>= FAST_LUT2_ONCE_MIN_OUTPUT) builds fast_lut2 immediately.
+        if !cfg!(miri) {
+            let large: Vec<u8> = sample
+                .iter()
+                .copied()
+                .cycle()
+                .take(FAST_LUT2_ONCE_MIN_OUTPUT)
+                .collect();
+            let enc_large = encoder.encode(&large).unwrap();
+            let decoder = HuffmanDecoder::new(encoder.tree().clone());
+            assert_eq!(
+                decoder
+                    .decode(&enc_large, FAST_LUT2_ONCE_MIN_OUTPUT)
+                    .unwrap(),
+                large
+            );
+            assert!(
+                decoder.fast_lut2.get().is_some(),
+                "one-shot decode >= FAST_LUT2_ONCE_MIN_OUTPUT must build fast_lut2"
+            );
+        }
+
+        // Reused decoder on 2048 B blocks promotes to fast_lut2 once cumulative decoded
+        // bytes reach FAST_LUT2_REUSE_MIN_BYTES (4096), and stops incrementing afterwards.
+        let blk_len = 2048usize;
+        let blk: Vec<u8> = sample.iter().copied().cycle().take(blk_len).collect();
+        let enc_blk = encoder.encode(&blk).unwrap();
+        let reused = HuffmanDecoder::new(encoder.tree().clone());
+        assert_eq!(reused.decode(&enc_blk, blk_len).unwrap(), blk);
+        assert!(reused.fast_lut2.get().is_none());
+        assert_eq!(reused.decode(&enc_blk, blk_len).unwrap(), blk);
+        assert!(reused.fast_lut2.get().is_none());
+        assert_eq!(reused.decoded_bytes.load(Ordering::Relaxed), 4096);
+        // Third call sees prev == 4096 >= FAST_LUT2_REUSE_MIN_BYTES and builds fast_lut2.
+        assert_eq!(reused.decode(&enc_blk, blk_len).unwrap(), blk);
+        assert!(reused.fast_lut2.get().is_some());
+        // Fourth call takes cached branch without touching decoded_bytes.
+        assert_eq!(reused.decode(&enc_blk, blk_len).unwrap(), blk);
+        assert_eq!(reused.decoded_bytes.load(Ordering::Relaxed), 4096);
+
+        // Tiny repeated decodes (< FAST_LUT2_REUSE_MIN_CALL_OUTPUT) never track or build.
+        let tiny: Vec<u8> = sample.iter().copied().cycle().take(64).collect();
+        let enc_tiny = encoder.encode(&tiny).unwrap();
+        let tiny_dec = HuffmanDecoder::new(encoder.tree().clone());
+        for _ in 0..10 {
+            assert_eq!(tiny_dec.decode(&enc_tiny, 64).unwrap(), tiny);
+        }
+        assert!(tiny_dec.fast_lut2.get().is_none());
+        assert_eq!(tiny_dec.decoded_bytes.load(Ordering::Relaxed), 0);
     }
 }

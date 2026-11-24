@@ -1205,6 +1205,7 @@ impl FseEncoder {
                 let x_max = (sym.freq as u64) << 36;
                 if state >= x_max {
                     let word = (state as u32).to_le();
+                    debug_assert!(local_pos + 4 <= CHUNK_HEADROOM); // PROVEN: <= 2048 renorms per 4096-symbol chunk (local_pos + 4 <= 8192 < 8200)
                     // SAFETY: `output.reserve(CHUNK_HEADROOM)` ensures at least `CHUNK_HEADROOM`
                     // (8200) writable spare bytes at `dst`. `tail.len() <= CHUNK_SYMS` (4096) and
                     // no two consecutive symbols in a multi-symbol table can both renorm, so at
@@ -2531,6 +2532,57 @@ mod bench_tests {
             "dictionary encoder entropy = {}, expected = {}",
             dict_encoder.stats().entropy,
             expected_large
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_t35_r1_fse_worst_case_renorm_density_chunk_headroom() -> Result<()> {
+        // Build a non-adaptive table where symbol `1` has the minimum normalized frequency
+        // (freq = 1 out of 4096) and symbol `0` has freq = 4095. Encoding an all-`1` payload
+        // gives the maximum possible 12-bit/symbol state growth and renorm density (~3/8
+        // renorms/symbol, expanding output by ~1.5x across full 4096-symbol chunks).
+        let cfg = FseConfig {
+            adaptive: false,
+            ..FseConfig::default()
+        };
+        let mut encoder = FseEncoder::new(cfg.clone())?;
+        let mut training = vec![0u8; 4095];
+        training.push(1u8);
+        encoder.analyze_frequencies(&training)?;
+        let table = encoder.table.as_ref().expect("table initialized");
+        assert_eq!(table.frequencies[1], 1);
+        assert_eq!(table.frequencies[0], 4095);
+
+        let payload_len = if cfg!(miri) { 4096 } else { 12_289 };
+        let payload = vec![1u8; payload_len];
+        let compressed = encoder.compress(&payload)?;
+        // Confirm worst-case renorm emission actually expanded the stream (~1.5 bytes/symbol).
+        assert!(
+            compressed.len() > payload_len,
+            "expected freq=1 worst-case payload to expand via heavy renorms (got {} <= {})",
+            compressed.len(),
+            payload_len
+        );
+        let mut decoder = FseDecoder::new();
+        let decoded = decoder.decompress(&compressed)?;
+        assert_eq!(decoded, payload);
+
+        // Also drive `encode_rans_chunks` directly from the maximum valid pre-renorm state
+        // (`(1 << 48) - 1`) on a full 4096-symbol chunk of `freq = 1` symbols, exercising
+        // immediate alternating 2-symbol renorms (`2^48 -> 2^16 -> 2^28 -> 2^40 -> renorm`)
+        // and verifying `debug_assert!(local_pos + 4 <= CHUNK_HEADROOM)` holds throughout.
+        let mut raw_out = Vec::new();
+        let mut state = (1u64 << 48) - 1;
+        let chunk = vec![1u8; 4096];
+        let enc_syms = encoder.table.as_ref().unwrap().enc_symbols;
+        FseEncoder::encode_rans_chunks::<false>(&chunk, &enc_syms, &mut raw_out, &mut state)?;
+        assert!(raw_out.len() <= 4096 * 2);
+        assert!(
+            raw_out.len() >= 6144,
+            "expected >= 1536 renorms (6144 bytes) in 4096 freq=1 symbols, got {}",
+            raw_out.len()
         );
 
         Ok(())
