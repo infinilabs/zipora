@@ -170,6 +170,49 @@ pub fn fast_search_byte_max_16(data: &[u8], key: u8) -> usize {
     binary_search_byte(data, key)
 }
 
+/// Scalar reference implementation of [`label_search16`].
+///
+/// Used on targets without compile-time SSE2 and tested directly against the
+/// SSE2 kernel on x86_64.
+#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse2"))))]
+#[inline]
+fn label_search16_scalar(labels: &[u8; 16], len: usize, needle: u8) -> Option<usize> {
+    labels[..len.min(16)].iter().position(|&b| b == needle)
+}
+
+/// Fast 16-byte label search for trie nodes whose 16-byte label block is
+/// unconditionally readable (e.g., `CsppTrie` / `ConcurrentCsppTrie` `cnt_type == 7`).
+///
+/// Returns the first index `< len.min(16)` equal to `needle`, or `None`.
+/// Because `labels` is `&[u8; 16]`, all 16 bytes are in bounds by type, so the
+/// baseline SSE2 path loads directly without a stack copy or runtime feature
+/// check (and runs natively under Miri on x86_64).
+#[inline]
+pub(crate) fn label_search16(labels: &[u8; 16], len: usize, needle: u8) -> Option<usize> {
+    let n = len.min(16);
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        // SAFETY: `labels` is `&[u8; 16]`, so an unaligned 16-byte SSE2 load is
+        // always in bounds; `target_feature = "sse2"` guarantees SSE2 support
+        // (baseline on x86_64, natively executed by Miri).
+        unsafe {
+            let v = _mm_loadu_si128(labels.as_ptr() as *const __m128i);
+            let eq = _mm_cmpeq_epi8(v, _mm_set1_epi8(needle as i8));
+            let valid_mask = (1u32 << n) - 1;
+            let hits = (_mm_movemask_epi8(eq) as u32) & valid_mask;
+            if hits == 0 {
+                None
+            } else {
+                Some(hits.trailing_zeros() as usize)
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    {
+        label_search16_scalar(labels, n, needle)
+    }
+}
+
 // ============================================================================
 // Configuration and engine types (kept for backward compatibility)
 // ============================================================================
@@ -520,6 +563,62 @@ mod tests {
         let pos = fast_search_byte(&data, 3);
         assert!(pos < data.len());
         assert_eq!(data[pos], 3);
+    }
+
+    #[test]
+    fn test_v2_label_search16_matches_fast_search() {
+        let mut labels = [0u8; 16];
+        for len in 0..=16usize {
+            for (i, b) in labels.iter_mut().enumerate() {
+                *b = (i * 13 + len) as u8;
+            }
+            for needle in 0u8..=255 {
+                // `fast_search_byte_max_16` returns the index, or `len` when `needle` is absent.
+                let idx = fast_search_byte_max_16(&labels[..len], needle);
+                assert_eq!(
+                    label_search16(&labels, len, needle),
+                    (idx < len).then_some(idx),
+                    "len={len} needle={needle}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_t38_label_search16_edge_cases_and_scalar_parity() {
+        // 1. All-equal arrays verify valid_mask strictly ignores trailing bytes >= len.
+        let all_aa = [0xAAu8; 16];
+        assert_eq!(label_search16(&all_aa, 0, 0xAA), None);
+        for len in 1..=20usize {
+            assert_eq!(
+                label_search16(&all_aa, len, 0xAA),
+                label_search16_scalar(&all_aa, len, 0xAA),
+                "all_aa len={len}"
+            );
+            assert_eq!(label_search16(&all_aa, len, 0xAA), Some(0));
+            assert_eq!(label_search16(&all_aa, len, 0x55), None);
+        }
+
+        // 2. Unsorted arrays with duplicates & extreme byte values (0x00, 0x7F, 0x80, 0xFF).
+        let patterns: [[u8; 16]; 3] = [
+            [
+                0xFF, 0x00, 0x80, 0x7F, 0x80, 0x01, 0xFE, 0x00, 0x7F, 0xFF, 0x42, 0x42, 0x10, 0x20,
+                0x30, 0x40,
+            ],
+            [0u8; 16],
+            [0xFFu8; 16],
+        ];
+        for labels in &patterns {
+            for len in 0..=20usize {
+                for needle in [0x00u8, 0x01, 0x10, 0x42, 0x7F, 0x80, 0xFE, 0xFF, 0x99] {
+                    assert_eq!(
+                        label_search16(labels, len, needle),
+                        label_search16_scalar(labels, len, needle),
+                        "len={len} needle={needle:#x}"
+                    );
+                }
+            }
+        }
     }
 
     // ===== Legacy FastSearchEngine tests (backward compat) =====

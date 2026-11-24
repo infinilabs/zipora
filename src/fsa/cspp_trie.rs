@@ -18,6 +18,58 @@ const FREE_LIST_NIL: u32 = u32::MAX;
 // Flag bit in MetaInfo::flags indicating this final node has a 1-slot value offset into `CsppTrie::values`.
 const HAS_VAL_SLOT: u8 = 0x40;
 
+/// Fast inline equality check for short byte slices (trie zpaths).
+///
+/// Avoids calling libc `bcmp` on 1–32 byte zpaths, keeping `CsppTrie::lookup`
+/// a register-clean leaf function without caller-saved register spills.
+#[inline(always)]
+fn bytes_eq_short(a: &[u8], b: &[u8]) -> bool {
+    debug_assert_eq!(a.len(), b.len());
+    let len = a.len();
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    // SAFETY: `a` and `b` both have length `len`, so every unaligned read
+    // below stays strictly within `0..len`.
+    unsafe {
+        if len >= 8 {
+            if len <= 16 {
+                let a0 = std::ptr::read_unaligned(pa as *const u64);
+                let b0 = std::ptr::read_unaligned(pb as *const u64);
+                let a1 = std::ptr::read_unaligned(pa.add(len - 8) as *const u64);
+                let b1 = std::ptr::read_unaligned(pb.add(len - 8) as *const u64);
+                return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+            }
+            let mut off = 0usize;
+            while off + 8 <= len {
+                let aw = std::ptr::read_unaligned(pa.add(off) as *const u64);
+                let bw = std::ptr::read_unaligned(pb.add(off) as *const u64);
+                if aw != bw {
+                    return false;
+                }
+                off += 8;
+            }
+            let a_tail = std::ptr::read_unaligned(pa.add(len - 8) as *const u64);
+            let b_tail = std::ptr::read_unaligned(pb.add(len - 8) as *const u64);
+            return a_tail == b_tail;
+        }
+        if len >= 4 {
+            let a0 = std::ptr::read_unaligned(pa as *const u32);
+            let b0 = std::ptr::read_unaligned(pb as *const u32);
+            let a1 = std::ptr::read_unaligned(pa.add(len - 4) as *const u32);
+            let b1 = std::ptr::read_unaligned(pb.add(len - 4) as *const u32);
+            return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+        }
+        if len >= 2 {
+            let a0 = std::ptr::read_unaligned(pa as *const u16);
+            let b0 = std::ptr::read_unaligned(pb as *const u16);
+            let a1 = std::ptr::read_unaligned(pa.add(len - 2) as *const u16);
+            let b1 = std::ptr::read_unaligned(pb.add(len - 2) as *const u16);
+            return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+        }
+        len == 0 || *pa == *pb
+    }
+}
+
 pub const SKIP_SLOTS: [u32; 16] = [
     1,
     1,
@@ -315,86 +367,89 @@ impl<'a> NodeView<'a> {
                 }
             }
             3 => {
-                if ch == self.get_label(2) {
+                let pad = self.bytes(1);
+                if ch == pad[0] {
                     return self.child(4);
                 }
-                if ch == self.get_label(1) {
+                let meta = self.meta();
+                if ch == meta.c_label[1] {
                     return self.child(3);
                 }
-                if ch == self.get_label(0) {
+                if ch == meta.c_label[0] {
                     return self.child(2);
                 }
                 NIL_STATE
             }
             4 => {
-                if ch == self.get_label(3) {
+                let pad = self.bytes(1);
+                if ch == pad[1] {
                     return self.child(5);
                 }
-                if ch == self.get_label(2) {
+                if ch == pad[0] {
                     return self.child(4);
                 }
-                if ch == self.get_label(1) {
+                let meta = self.meta();
+                if ch == meta.c_label[1] {
                     return self.child(3);
                 }
-                if ch == self.get_label(0) {
+                if ch == meta.c_label[0] {
                     return self.child(2);
                 }
                 NIL_STATE
             }
             5 => {
-                if ch == self.get_label(4) {
+                let pad = self.bytes(1);
+                if ch == pad[2] {
                     return self.child(6);
                 }
-                if ch == self.get_label(3) {
+                if ch == pad[1] {
                     return self.child(5);
                 }
-                if ch == self.get_label(2) {
+                if ch == pad[0] {
                     return self.child(4);
                 }
-                if ch == self.get_label(1) {
+                let meta = self.meta();
+                if ch == meta.c_label[1] {
                     return self.child(3);
                 }
-                if ch == self.get_label(0) {
+                if ch == meta.c_label[0] {
                     return self.child(2);
                 }
                 NIL_STATE
             }
             6 => {
-                if ch == self.get_label(5) {
+                let pad = self.bytes(1);
+                if ch == pad[3] {
                     return self.child(7);
                 }
-                if ch == self.get_label(4) {
+                if ch == pad[2] {
                     return self.child(6);
                 }
-                if ch == self.get_label(3) {
+                if ch == pad[1] {
                     return self.child(5);
                 }
-                if ch == self.get_label(2) {
+                if ch == pad[0] {
                     return self.child(4);
                 }
-                if ch == self.get_label(1) {
+                let meta = self.meta();
+                if ch == meta.c_label[1] {
                     return self.child(3);
                 }
-                if ch == self.get_label(0) {
+                if ch == meta.c_label[0] {
                     return self.child(2);
                 }
                 NIL_STATE
             }
             7 => {
                 let n_children = self.n_children();
-                let label_slice = unsafe {
-                    // SAFETY: cnt_type 7 labels at slots 1-4 (16 bytes), curr+1..curr+5 within mempool bounds
-                    let ptr = self.nodes.as_ptr().add(self.curr as usize + 1) as *const u8;
-                    std::slice::from_raw_parts(ptr, 16)
+                // SAFETY: cnt_type 7 labels live at slots 1..5 (16 initialized bytes),
+                // and `well_formed` guarantees `curr + 5 <= self.nodes.len()`.
+                let labels: &[u8; 16] = unsafe {
+                    &*(self.nodes.as_ptr().add(self.curr as usize + 1) as *const [u8; 16])
                 };
-                let idx = crate::fsa::fast_search::fast_search_byte_max_16(
-                    &label_slice[0..n_children],
-                    ch,
-                );
-                if idx < n_children {
-                    self.child(5 + idx)
-                } else {
-                    NIL_STATE
+                match crate::fsa::fast_search::label_search16(labels, n_children, ch) {
+                    Some(idx) => self.child(5 + idx),
+                    None => NIL_STATE,
                 }
             }
             8 => {
@@ -805,29 +860,27 @@ impl CsppTrie {
             let zlen = view.zpath_len();
 
             if zlen > 0 {
+                if key.len() - pos < zlen {
+                    return None;
+                }
                 let zpath = view.zpath_slice();
-                let match_len = std::cmp::min(zlen, key.len() - pos);
-                if key[pos..pos + match_len] != zpath[..match_len] {
+                if !bytes_eq_short(&key[pos..pos + zlen], zpath) {
                     return None;
                 }
-                pos += match_len;
-                if key.len() - pos < zlen - match_len {
-                    // key ended before zpath
-                    return None;
-                }
+                pos += zlen;
                 if key.len() == pos {
-                    if view.is_final() {
-                        return Some(view.valpos());
-                    }
-                    return None;
+                    return if view.is_final() {
+                        Some(view.valpos())
+                    } else {
+                        None
+                    };
                 }
-            } else {
-                if key.len() == pos {
-                    if view.is_final() {
-                        return Some(view.valpos());
-                    }
-                    return None;
-                }
+            } else if key.len() == pos {
+                return if view.is_final() {
+                    Some(view.valpos())
+                } else {
+                    None
+                };
             }
 
             let next = view.state_move(key[pos]);
@@ -1103,6 +1156,7 @@ impl CsppTrie {
     }
 
     /// Build a cnt_type 8 (bitmap) node from sorted labels and children.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)] // internal recursive helper; arg bundle would add indirection on a hot path
     fn build_bitmap_node(
         &mut self,
@@ -1157,6 +1211,7 @@ impl CsppTrie {
     }
 
     /// Add a child to an existing cnt_type 8 (bitmap) node.
+    #[inline(never)]
     fn add_state_move_bitmap(&mut self, curr: u32, ch: u8, suffix_node: u32) -> u32 {
         // Phase 1: Extract all data from old node
         // SAFETY: curr validated as existing node index by caller
@@ -1175,20 +1230,25 @@ impl CsppTrie {
             let rank_src = self.mempool.as_ptr().add(curr as usize + 1) as *const u8;
             std::ptr::copy_nonoverlapping(rank_src, rank_prefix.as_mut_ptr(), 4);
         }
-        let mut old_children = [0u32; 257];
+        let mut old_children = std::mem::MaybeUninit::<[u32; 257]>::uninit();
+        let old_children_ptr = old_children.as_mut_ptr() as *mut u32;
+        debug_assert!(old_n < 257);
         for i in 0..old_n {
-            // SAFETY: cnt_type=8 children at slots 10+, i < old_n ≤ 256
-            old_children[i] = unsafe { self.mempool[curr as usize + 10 + i].child };
+            // SAFETY: cnt_type=8 children at slots 10+, i < old_n <= 256 < 257.
+            unsafe {
+                *old_children_ptr.add(i) = self.mempool.get_unchecked(curr as usize + 10 + i).child;
+            }
         }
         let zpath_padded = (zpath_len + 3) & !3;
         let trailing_len = zpath_padded + if is_final { self.val_slot_bytes() } else { 0 };
-        let mut trailing = [0u8; 512];
+        let mut trailing = std::mem::MaybeUninit::<[u8; 512]>::uninit();
         if trailing_len > 0 {
+            debug_assert!(trailing_len <= 512);
             let off = (10 + old_n) * ALIGN_SIZE;
-            // SAFETY: trailing data allocated at (10+n_children)*4 byte offset, trailing_len ≤ 512
+            // SAFETY: trailing data allocated at (10+n_children)*4 byte offset, trailing_len <= 512.
             unsafe {
                 let src = (self.mempool.as_ptr().add(curr as usize) as *const u8).add(off);
-                std::ptr::copy_nonoverlapping(src, trailing.as_mut_ptr(), trailing_len);
+                std::ptr::copy_nonoverlapping(src, trailing.as_mut_ptr() as *mut u8, trailing_len);
             }
         }
 
@@ -1210,10 +1270,18 @@ impl CsppTrie {
             cumulative += w.count_ones();
         }
         // Insert child at ch_rank
-        for i in (ch_rank..old_n).rev() {
-            old_children[i + 1] = old_children[i];
+        // SAFETY: ch_rank <= old_n <= 255, so shifting old_n - ch_rank elements right by 1
+        // stays within the 257-element `old_children` buffer and initializes 0..old_n + 1.
+        unsafe {
+            if ch_rank < old_n {
+                std::ptr::copy(
+                    old_children_ptr.add(ch_rank),
+                    old_children_ptr.add(ch_rank + 1),
+                    old_n - ch_rank,
+                );
+            }
+            *old_children_ptr.add(ch_rank) = suffix_node;
         }
-        old_children[ch_rank] = suffix_node;
         let new_n = old_n + 1;
 
         // Phase 3: Build new node
@@ -1233,11 +1301,11 @@ impl CsppTrie {
             let bmp_dst = p.add(2) as *mut u8;
             std::ptr::copy_nonoverlapping(bitmap.as_ptr(), bmp_dst, 32);
             for i in 0..new_n {
-                (*p.add(10 + i)).child = old_children[i];
+                (*p.add(10 + i)).child = *old_children_ptr.add(i);
             }
             if trailing_len > 0 {
                 let dst = (p as *mut u8).add((10 + new_n) * ALIGN_SIZE);
-                std::ptr::copy_nonoverlapping(trailing.as_ptr(), dst, trailing_len);
+                std::ptr::copy_nonoverlapping(trailing.as_ptr() as *const u8, dst, trailing_len);
             }
         }
         node
@@ -1283,12 +1351,10 @@ impl CsppTrie {
                 labels[2..old_n].copy_from_slice(&pad[..old_n - 2]);
             }
             7 => {
-                // SAFETY: cnt_type 7 labels at slots 1-4 (16 bytes), old_n ≤ 16
+                // SAFETY: cnt_type 7 labels at slots 1-4 (16 bytes), old_n <= 16.
                 unsafe {
                     let src = self.mempool.as_ptr().add(curr as usize + 1) as *const u8;
-                    for i in 0..old_n {
-                        labels[i] = *src.add(i);
-                    }
+                    std::ptr::copy_nonoverlapping(src, labels.as_mut_ptr(), old_n);
                 }
             }
             _ => unreachable!(),
@@ -1297,23 +1363,34 @@ impl CsppTrie {
         // Extract children
         let mut children = [0u32; 17];
         for i in 0..old_n {
-            // SAFETY: children at old_skip+i, i < old_n ≤ 16
-            children[i] = unsafe { self.mempool[curr as usize + old_skip + i].child };
+            // SAFETY: children at old_skip+i, i < old_n <= 16.
+            children[i] = unsafe {
+                self.mempool
+                    .get_unchecked(curr as usize + old_skip + i)
+                    .child
+            };
         }
 
         // Extract trailing data (zpath + optional value-offset slot)
         let zpath_padded = (zpath_len + 3) & !3;
         let trailing_len = zpath_padded + if is_final { self.val_slot_bytes() } else { 0 };
-        let mut trailing = [0u8; 512];
+        let mut trailing = std::mem::MaybeUninit::<[u8; 512]>::uninit();
         if trailing_len > 0 {
+            debug_assert!(trailing_len <= 512);
             let trailing_start = (old_skip + old_n) * ALIGN_SIZE;
-            // SAFETY: trailing data allocated at (old_skip+old_n)*4 byte offset, trailing_len ≤ 512
+            // SAFETY: trailing data allocated at (old_skip+old_n)*4 byte offset, trailing_len <= 512.
             unsafe {
                 let src =
                     (self.mempool.as_ptr().add(curr as usize) as *const u8).add(trailing_start);
-                std::ptr::copy_nonoverlapping(src, trailing.as_mut_ptr(), trailing_len);
+                std::ptr::copy_nonoverlapping(src, trailing.as_mut_ptr() as *mut u8, trailing_len);
             }
         }
+        let trailing_slice: &[u8] = if trailing_len > 0 {
+            // SAFETY: `0..trailing_len` of `trailing` was initialized above.
+            unsafe { std::slice::from_raw_parts(trailing.as_ptr() as *const u8, trailing_len) }
+        } else {
+            &[]
+        };
 
         // Phase 2: Insert ch into sorted labels
         let idx = labels[..old_n].partition_point(|&l| l < ch);
@@ -1341,7 +1418,7 @@ impl CsppTrie {
                 new_n,
                 meta.flags,
                 zpath_len,
-                &trailing,
+                trailing_slice,
                 trailing_len,
             );
         }
@@ -1388,9 +1465,7 @@ impl CsppTrie {
                     std::ptr::write_unaligned((p as *mut u8).add(2) as *mut u16, new_n as u16);
                     // Labels in slots 1-4
                     let lbl_ptr = p.add(1) as *mut u8;
-                    for i in 0..new_n {
-                        *lbl_ptr.add(i) = labels[i];
-                    }
+                    std::ptr::copy_nonoverlapping(labels.as_ptr(), lbl_ptr, new_n);
                     for i in new_n..16 {
                         *lbl_ptr.add(i) = 0;
                     }
@@ -1406,7 +1481,7 @@ impl CsppTrie {
             // Write trailing data
             if trailing_len > 0 {
                 let dst = (p as *mut u8).add((new_skip + new_n) * ALIGN_SIZE);
-                std::ptr::copy_nonoverlapping(trailing.as_ptr(), dst, trailing_len);
+                std::ptr::copy_nonoverlapping(trailing_slice.as_ptr(), dst, trailing_len);
             }
         }
         node
@@ -1579,6 +1654,7 @@ impl CsppTrie {
 
     /// Find the mempool slot containing the child pointer for label `ch`.
     /// Returns NIL_STATE if `ch` is not a child of this node.
+    #[inline]
     fn find_child_slot(&self, curr: u32, ch: u8) -> u32 {
         let view = self.node_view_trusted(curr);
         let cnt_type = view.cnt_type();
@@ -1593,34 +1669,97 @@ impl CsppTrie {
             }
             2 => {
                 let meta = view.meta();
-                if ch == meta.c_label[0] {
-                    curr + 1
-                } else if ch == meta.c_label[1] {
+                if ch == meta.c_label[1] {
                     curr + 2
+                } else if ch == meta.c_label[0] {
+                    curr + 1
                 } else {
                     NIL_STATE
                 }
             }
-            3..=6 => {
-                for i in 0..cnt_type as usize {
-                    if ch == view.get_label(i) {
-                        return curr + 2 + i as u32;
-                    }
+            3 => {
+                let pad = view.bytes(1);
+                if ch == pad[0] {
+                    return curr + 4;
+                }
+                let meta = view.meta();
+                if ch == meta.c_label[1] {
+                    return curr + 3;
+                }
+                if ch == meta.c_label[0] {
+                    return curr + 2;
+                }
+                NIL_STATE
+            }
+            4 => {
+                let pad = view.bytes(1);
+                if ch == pad[1] {
+                    return curr + 5;
+                }
+                if ch == pad[0] {
+                    return curr + 4;
+                }
+                let meta = view.meta();
+                if ch == meta.c_label[1] {
+                    return curr + 3;
+                }
+                if ch == meta.c_label[0] {
+                    return curr + 2;
+                }
+                NIL_STATE
+            }
+            5 => {
+                let pad = view.bytes(1);
+                if ch == pad[2] {
+                    return curr + 6;
+                }
+                if ch == pad[1] {
+                    return curr + 5;
+                }
+                if ch == pad[0] {
+                    return curr + 4;
+                }
+                let meta = view.meta();
+                if ch == meta.c_label[1] {
+                    return curr + 3;
+                }
+                if ch == meta.c_label[0] {
+                    return curr + 2;
+                }
+                NIL_STATE
+            }
+            6 => {
+                let pad = view.bytes(1);
+                if ch == pad[3] {
+                    return curr + 7;
+                }
+                if ch == pad[2] {
+                    return curr + 6;
+                }
+                if ch == pad[1] {
+                    return curr + 5;
+                }
+                if ch == pad[0] {
+                    return curr + 4;
+                }
+                let meta = view.meta();
+                if ch == meta.c_label[1] {
+                    return curr + 3;
+                }
+                if ch == meta.c_label[0] {
+                    return curr + 2;
                 }
                 NIL_STATE
             }
             7 => {
                 let n = view.n_children();
-                // SAFETY: cnt_type 7 labels at slots 1-4 (16 bytes), curr+1..curr+5 within mempool bounds
-                let label_slice = unsafe {
-                    let ptr = self.mempool.as_ptr().add(curr as usize + 1) as *const u8;
-                    std::slice::from_raw_parts(ptr, 16)
-                };
-                let idx = crate::fsa::fast_search::fast_search_byte_max_16(&label_slice[..n], ch);
-                if idx < n {
-                    curr + 5 + idx as u32
-                } else {
-                    NIL_STATE
+                // SAFETY: cnt_type 7 labels live at slots 1..5 (16 initialized bytes),
+                // curr+1..curr+5 within mempool bounds for trusted live nodes.
+                let labels: &[u8; 16] =
+                    unsafe { &*(self.mempool.as_ptr().add(curr as usize + 1) as *const [u8; 16]) };
+                match crate::fsa::fast_search::label_search16(labels, n, ch) {
+                    Some(idx) => curr + 5 + idx as u32,
+                    None => NIL_STATE,
                 }
             }
             8 => {
@@ -1661,76 +1800,92 @@ impl CsppTrie {
         let mut pos: usize = 0;
 
         loop {
-            // Extract node properties (drop borrow before any mutation)
-            let (cnt_type, zpath_len, is_final, skip, n_children) = {
-                let view = self.node_view_trusted(curr);
-                (
-                    view.cnt_type(),
-                    view.zpath_len(),
-                    view.is_final(),
-                    view.skip_slots(),
-                    view.n_children(),
-                )
-            };
-
-            let node_size = (skip + n_children) * ALIGN_SIZE
-                + ((zpath_len + 3) & !3)
-                + if is_final { self.val_slot_bytes() } else { 0 };
+            // SAFETY: `curr` starts at `INITIAL_STATE` (0) and follows live child transitions
+            // constructed by `CsppTrie`, so `curr < self.mempool.len()`.
+            let meta = unsafe { self.mempool.get_unchecked(curr as usize).meta };
+            let zpath_len = meta.n_zpath_len as usize;
 
             if zpath_len > 0 {
-                // Copy zpath to stack buffer before any mutation
-                let mut zpath_buf = [0u8; 256];
+                let (skip, n_children) = {
+                    let view = self.node_view_trusted(curr);
+                    (view.skip_slots(), view.n_children())
+                };
                 let zpath_off = (skip + n_children) * ALIGN_SIZE;
-                // SAFETY: zpath at byte offset (curr+skip+n_children)*4, length zpath_len ≤ 254
-                unsafe {
-                    let src =
-                        (self.mempool.as_ptr().add(curr as usize) as *const u8).add(zpath_off);
-                    std::ptr::copy_nonoverlapping(src, zpath_buf.as_mut_ptr(), zpath_len);
-                }
-
-                // Compare key against zpath
                 let remaining_key = key.len() - pos;
-                let match_len = std::cmp::min(zpath_len, remaining_key);
-                let mut mismatch_at: Option<usize> = None;
-                for i in 0..match_len {
-                    if key[pos + i] != zpath_buf[i] {
-                        mismatch_at = Some(i);
-                        break;
-                    }
-                }
 
-                if let Some(zidx) = mismatch_at {
-                    // ForkBranch: divergence within zpath
-                    let (new_suffix, valpos) = self.new_suffix_chain(&key[pos + zidx + 1..]);
-                    let (new_parent, _old_suffix) = self.fork(
-                        curr,
-                        zidx,
-                        skip,
-                        n_children,
-                        zpath_len,
-                        node_size,
-                        &zpath_buf[..zpath_len],
-                        key[pos + zidx],
-                        new_suffix,
-                    );
-                    if curr_slot != NIL_STATE {
-                        // SAFETY: curr_slot validated as parent's child pointer slot by find_child_slot
-                        unsafe {
-                            (*self.mempool.as_mut_ptr().add(curr_slot as usize)).child = new_parent;
+                // Fast path: compare directly against mempool without copying zpath to the stack.
+                let full_match = {
+                    // SAFETY: zpath lives at byte offset `(curr + skip + n_children) * 4`,
+                    // length `zpath_len <= MAX_ZPATH`, within `self.mempool`.
+                    let zpath = unsafe {
+                        let src =
+                            (self.mempool.as_ptr().add(curr as usize) as *const u8).add(zpath_off);
+                        std::slice::from_raw_parts(src, zpath_len)
+                    };
+                    remaining_key >= zpath_len && bytes_eq_short(&key[pos..pos + zpath_len], zpath)
+                };
+
+                if full_match {
+                    pos += zpath_len;
+                } else {
+                    // Copy zpath into a stack buffer only on actual divergence or prefix split.
+                    let mut zpath_buf = std::mem::MaybeUninit::<[u8; 256]>::uninit();
+                    let match_len = std::cmp::min(zpath_len, remaining_key);
+                    let mut mismatch_at: Option<usize> = None;
+                    // SAFETY: zpath lives at `(curr + skip + n_children) * 4`, length `zpath_len <= 254 <= 256`.
+                    let zpath_slice: &[u8] = unsafe {
+                        let src =
+                            (self.mempool.as_ptr().add(curr as usize) as *const u8).add(zpath_off);
+                        let zpath = std::slice::from_raw_parts(src, zpath_len);
+                        for i in 0..match_len {
+                            if key[pos + i] != zpath[i] {
+                                mismatch_at = Some(i);
+                                break;
+                            }
                         }
-                    }
-                    self.free_node(curr, node_size);
-                    self.n_words += 1;
-                    if key.len() > self.max_word_len {
-                        self.max_word_len = key.len();
-                    }
-                    return (true, valpos);
-                }
+                        std::ptr::copy_nonoverlapping(
+                            src,
+                            zpath_buf.as_mut_ptr() as *mut u8,
+                            zpath_len,
+                        );
+                        std::slice::from_raw_parts(zpath_buf.as_ptr() as *const u8, zpath_len)
+                    };
 
-                pos += match_len;
+                    let is_final = (meta.flags & 0x10) != 0;
+                    let node_size = (skip + n_children) * ALIGN_SIZE
+                        + ((zpath_len + 3) & !3)
+                        + if is_final { self.val_slot_bytes() } else { 0 };
 
-                if remaining_key < zpath_len {
-                    // SplitZpath: key exhausted within zpath
+                    if let Some(zidx) = mismatch_at {
+                        // ForkBranch: divergence within zpath
+                        let (new_suffix, valpos) = self.new_suffix_chain(&key[pos + zidx + 1..]);
+                        let (new_parent, _old_suffix) = self.fork(
+                            curr,
+                            zidx,
+                            skip,
+                            n_children,
+                            zpath_len,
+                            node_size,
+                            zpath_slice,
+                            key[pos + zidx],
+                            new_suffix,
+                        );
+                        if curr_slot != NIL_STATE {
+                            // SAFETY: curr_slot validated as parent's child pointer slot by find_child_slot
+                            unsafe {
+                                (*self.mempool.as_mut_ptr().add(curr_slot as usize)).child =
+                                    new_parent;
+                            }
+                        }
+                        self.free_node(curr, node_size);
+                        self.n_words += 1;
+                        if key.len() > self.max_word_len {
+                            self.max_word_len = key.len();
+                        }
+                        return (true, valpos);
+                    }
+
+                    // SplitZpath: key exhausted within zpath (`remaining_key < zpath_len`).
                     let (prefix_node, valpos) = self.split_zpath(
                         curr,
                         match_len,
@@ -1738,7 +1893,7 @@ impl CsppTrie {
                         n_children,
                         zpath_len,
                         node_size,
-                        &zpath_buf[..zpath_len],
+                        zpath_slice,
                     );
                     if curr_slot != NIL_STATE {
                         // SAFETY: curr_slot validated as parent's child pointer slot by find_child_slot
@@ -1754,102 +1909,89 @@ impl CsppTrie {
                     }
                     return (true, valpos);
                 }
-
-                if pos == key.len() {
-                    // Key exhausted at zpath end
-                    if is_final {
-                        return (false, self.node_view_trusted(curr).valpos());
-                    }
-                    // MarkFinalState
-                    let old_size = node_size;
-                    let new_size = old_size + self.val_slot_bytes();
-                    let new_curr = self.realloc_node(curr, old_size, new_size);
-                    let (vp, val_idx) = self.alloc_valpos();
-                    let final_flags = self.final_flags();
-                    // SAFETY: new_curr from realloc_node, setting is_final flag bit and value offset slot
-                    unsafe {
-                        let base = self.mempool.as_mut_ptr();
-                        (*base.add(new_curr as usize)).meta.flags |= final_flags;
-                        if self.valsize > 0 {
-                            let val_slot =
-                                new_curr as usize + skip + n_children + ((zpath_len + 3) >> 2);
-                            (*base.add(val_slot)).child = val_idx;
-                        }
-                    }
-                    if curr_slot != NIL_STATE && new_curr != curr {
-                        // SAFETY: curr_slot validated as parent's child pointer slot by find_child_slot
-                        unsafe {
-                            (*self.mempool.as_mut_ptr().add(curr_slot as usize)).child = new_curr;
-                        }
-                    }
-                    self.n_words += 1;
-                    if key.len() > self.max_word_len {
-                        self.max_word_len = key.len();
-                    }
-                    return (true, vp);
-                }
-            } else {
-                // No zpath
-                if pos == key.len() {
-                    if is_final {
-                        return (false, self.node_view_trusted(curr).valpos());
-                    }
-                    if cnt_type == 15 {
-                        // MarkFinalStateOnFastNode: value-offset slot already allocated in init_root
-                        let (vp, val_idx) = self.alloc_valpos();
-                        let final_flags = self.final_flags();
-                        // SAFETY: curr validated as fast node (cnt_type=15), setting is_final flag bit and value offset slot
-                        unsafe {
-                            let base = self.mempool.as_mut_ptr();
-                            (*base.add(curr as usize)).meta.flags |= final_flags;
-                            if self.valsize > 0 {
-                                (*base.add(curr as usize + 2 + 256)).child = val_idx;
-                            }
-                        }
-                        self.n_words += 1;
-                        if key.len() > self.max_word_len {
-                            self.max_word_len = key.len();
-                        }
-                        return (true, vp);
-                    }
-                    // MarkFinalState for non-fast node
-                    let old_size = node_size;
-                    let new_size = old_size + self.val_slot_bytes();
-                    let new_curr = self.realloc_node(curr, old_size, new_size);
-                    let (vp, val_idx) = self.alloc_valpos();
-                    let final_flags = self.final_flags();
-                    // SAFETY: new_curr from realloc_node, setting is_final flag bit and value offset slot
-                    unsafe {
-                        let base = self.mempool.as_mut_ptr();
-                        (*base.add(new_curr as usize)).meta.flags |= final_flags;
-                        if self.valsize > 0 {
-                            let val_slot = new_curr as usize + skip + n_children;
-                            (*base.add(val_slot)).child = val_idx;
-                        }
-                    }
-                    if curr_slot != NIL_STATE && new_curr != curr {
-                        // SAFETY: curr_slot validated as parent's child pointer slot by find_child_slot
-                        unsafe {
-                            (*self.mempool.as_mut_ptr().add(curr_slot as usize)).child = new_curr;
-                        }
-                    }
-                    self.n_words += 1;
-                    if key.len() > self.max_word_len {
-                        self.max_word_len = key.len();
-                    }
-                    return (true, vp);
-                }
             }
 
-            // Transition on key[pos]
+            if pos == key.len() {
+                let is_final = (meta.flags & 0x10) != 0;
+                if is_final {
+                    return (false, self.node_view_trusted(curr).valpos());
+                }
+                let cnt_type = meta.flags & 0x0F;
+                if cnt_type == 15 {
+                    // MarkFinalStateOnFastNode: value-offset slot already allocated in init_root
+                    let (vp, val_idx) = self.alloc_valpos();
+                    let final_flags = self.final_flags();
+                    // SAFETY: curr validated as fast node (cnt_type=15), setting is_final flag bit and value offset slot
+                    unsafe {
+                        let base = self.mempool.as_mut_ptr();
+                        (*base.add(curr as usize)).meta.flags |= final_flags;
+                        if self.valsize > 0 {
+                            (*base.add(curr as usize + 2 + 256)).child = val_idx;
+                        }
+                    }
+                    self.n_words += 1;
+                    if key.len() > self.max_word_len {
+                        self.max_word_len = key.len();
+                    }
+                    return (true, vp);
+                }
+                // MarkFinalState for non-fast node (with or without zpath)
+                let (skip, n_children) = {
+                    let view = self.node_view_trusted(curr);
+                    (view.skip_slots(), view.n_children())
+                };
+                let old_size = (skip + n_children) * ALIGN_SIZE + ((zpath_len + 3) & !3);
+                let new_size = old_size + self.val_slot_bytes();
+                let new_curr = self.realloc_node(curr, old_size, new_size);
+                let (vp, val_idx) = self.alloc_valpos();
+                let final_flags = self.final_flags();
+                // SAFETY: new_curr from realloc_node, setting is_final flag bit and value offset slot
+                unsafe {
+                    let base = self.mempool.as_mut_ptr();
+                    (*base.add(new_curr as usize)).meta.flags |= final_flags;
+                    if self.valsize > 0 {
+                        let val_slot =
+                            new_curr as usize + skip + n_children + ((zpath_len + 3) >> 2);
+                        (*base.add(val_slot)).child = val_idx;
+                    }
+                }
+                if curr_slot != NIL_STATE && new_curr != curr {
+                    // SAFETY: curr_slot validated as parent's child pointer slot by find_child_slot
+                    unsafe {
+                        (*self.mempool.as_mut_ptr().add(curr_slot as usize)).child = new_curr;
+                    }
+                }
+                self.n_words += 1;
+                if key.len() > self.max_word_len {
+                    self.max_word_len = key.len();
+                }
+                return (true, vp);
+            }
+
+            // Single child lookup returning the slot directly (avoids a duplicate search on descent).
             let ch = key[pos];
-            let next = self.node_view_trusted(curr).state_move(ch);
+            let slot = self.find_child_slot(curr, ch);
+            let next = if slot != NIL_STATE {
+                // SAFETY: `find_child_slot` returns a live child-pointer slot within `self.mempool`.
+                unsafe { self.mempool.get_unchecked(slot as usize).child }
+            } else {
+                NIL_STATE
+            };
 
             if next == NIL_STATE {
                 // MatchFail: no child for this byte
                 let (suffix_node, valpos) = self.new_suffix_chain(&key[pos + 1..]);
+                let cnt_type = meta.flags & 0x0F;
 
                 if cnt_type != 15 {
+                    let (skip, n_children) = {
+                        let view = self.node_view_trusted(curr);
+                        (view.skip_slots(), view.n_children())
+                    };
+                    let is_final = (meta.flags & 0x10) != 0;
+                    let node_size = (skip + n_children) * ALIGN_SIZE
+                        + ((zpath_len + 3) & !3)
+                        + if is_final { self.val_slot_bytes() } else { 0 };
                     let new_curr = self.add_state_move(curr, ch, suffix_node);
                     if curr_slot != NIL_STATE {
                         // SAFETY: curr_slot validated as parent's child pointer slot by find_child_slot
@@ -1859,13 +2001,9 @@ impl CsppTrie {
                     }
                     self.free_node(curr, node_size);
                 } else {
-                    // SAFETY: fast node (cnt_type=15) child at slot 2+ch, slot 1 holds real_cnt BigCount
+                    // SAFETY: fast node (cnt_type=15) child at slot 2+ch (`slot`), slot 1 holds real_cnt BigCount
                     unsafe {
-                        (*self
-                            .mempool
-                            .as_mut_ptr()
-                            .add(curr as usize + 2 + ch as usize))
-                        .child = suffix_node;
+                        (*self.mempool.as_mut_ptr().add(slot as usize)).child = suffix_node;
                         // Increment real count at slot 1
                         let real_cnt = &mut (*self.mempool.as_mut_ptr().add(curr as usize + 1)).big;
                         real_cnt.n_children += 1;
@@ -1879,7 +2017,7 @@ impl CsppTrie {
             }
 
             // Advance to next node
-            curr_slot = self.find_child_slot(curr, ch);
+            curr_slot = slot;
             curr = next;
             pos += 1;
         }
@@ -2838,6 +2976,23 @@ mod tests {
                     Some(0xCAFE_0000_0000_0000u64 | (*i as u64)),
                     "value corrupted via 32-bit offset wrap for key {k}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn test_t38_bytes_eq_short_exhaustive() {
+        for len in 0..=64usize {
+            let a: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            let mut b = a.clone();
+            assert!(bytes_eq_short(&a, &b), "len={len} equal failed");
+            for pos in 0..len {
+                b[pos] ^= 0x01;
+                assert!(
+                    !bytes_eq_short(&a, &b),
+                    "len={len} mismatch at pos={pos} missed"
+                );
+                b[pos] ^= 0x01;
             }
         }
     }

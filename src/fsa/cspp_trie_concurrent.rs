@@ -677,12 +677,9 @@ impl<'a> ConcurrentNodeView<'a> {
                     words[3].load(Ordering::Relaxed),
                 ];
                 let label_buf: [u8; 16] = bytemuck::cast(label_words);
-                let idx =
-                    crate::fsa::fast_search::fast_search_byte_max_16(&label_buf[..n_children], ch);
-                if idx < n_children {
-                    self.child(5 + idx)
-                } else {
-                    NIL_STATE
+                match crate::fsa::fast_search::label_search16(&label_buf, n_children, ch) {
+                    Some(idx) => self.child(5 + idx),
+                    None => NIL_STATE,
                 }
             }
             8 => {
@@ -789,11 +786,9 @@ impl<'a> ConcurrentNodeView<'a> {
                     words[3].load(Ordering::Relaxed),
                 ];
                 let label_buf: [u8; 16] = bytemuck::cast(label_words);
-                let idx = crate::fsa::fast_search::fast_search_byte_max_16(&label_buf[..n], ch);
-                if idx < n {
-                    self.curr + 5 + idx as u32
-                } else {
-                    NIL_STATE
+                match crate::fsa::fast_search::label_search16(&label_buf, n, ch) {
+                    Some(idx) => self.curr + 5 + idx as u32,
+                    None => NIL_STATE,
                 }
             }
             8 => {
