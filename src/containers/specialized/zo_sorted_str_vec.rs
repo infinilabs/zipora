@@ -53,9 +53,7 @@ use std::fs::File;
 /// ```
 #[derive(Debug, Clone)]
 pub struct ZoSortedStrVec {
-    /// Bit vector marking string boundaries (1 = start of string)
-    _boundaries: BitVector,
-    /// RankSelect structure for fast offset calculation
+    /// RankSelect structure (owning the boundary BitVector) for fast offset calculation
     rank_select: RankSelectInterleaved256,
     /// Concatenated string data with null terminators
     data: Vec<u8>,
@@ -82,12 +80,6 @@ impl ZoSortedStrVec {
     pub fn from_sorted_strings(strings: Vec<String>) -> Result<Self> {
         if strings.is_empty() {
             return Ok(Self::empty());
-        }
-
-        if strings.iter().any(|s| s.as_bytes().contains(&0)) {
-            return Err(ZiporaError::invalid_data(
-                "ZoSortedStrVec strings cannot contain interior NUL bytes",
-            ));
         }
 
         // Verify strings are sorted
@@ -148,14 +140,10 @@ impl ZoSortedStrVec {
 
     /// Create an empty ZoSortedStrVec
     fn empty() -> Self {
-        let boundaries = BitVector::new();
-        let rank_select = RankSelectInterleaved256::new(boundaries.clone()).unwrap_or_else(|_| {
-            // Fallback for empty BitVector - this shouldn't fail in practice
-            RankSelectInterleaved256::new(BitVector::new()).expect("empty bitvector is valid")
-        });
+        let rank_select =
+            RankSelectInterleaved256::new(BitVector::new()).expect("empty bitvector is valid");
 
         Self {
-            _boundaries: boundaries,
             rank_select,
             data: Vec::new(),
             len: 0,
@@ -214,16 +202,16 @@ impl ZoSortedStrVec {
             bit_vector.push(bit)?;
         }
 
-        // Build RankSelect structure
-        let rank_select = RankSelectInterleaved256::new(bit_vector.clone())?;
+        // Build RankSelect structure (transfers ownership of bit_vector without cloning)
+        let bit_len = bit_vector.len();
+        let rank_select = RankSelectInterleaved256::new(bit_vector)?;
 
-        let memory_usage = bit_vector.len() / 8 + // Approximate BitVector memory
+        let memory_usage = bit_len / 8 + // Approximate BitVector memory inside RankSelect
                           (rank_select.len() / 256) * 4 + // Approximate RankSelectInterleaved256 memory
                           data.capacity() +
                           std::mem::size_of::<Self>();
 
         Ok(Self {
-            _boundaries: bit_vector,
             rank_select,
             data,
             len,
@@ -247,23 +235,26 @@ impl ZoSortedStrVec {
             return None;
         }
 
-        // Find the start position of the string using rank/select
-        // select1(index) returns the position of the (index+1)th set bit (0-indexed)
+        // Find the start position of the string using rank/select:
+        // select1(index) returns the position of the (index+1)th set bit (0-indexed).
         let start_pos = self.rank_select.select1(index).ok()?;
 
-        // Check if this is an empty string (starts with null terminator)
-        if self.data[start_pos] == 0 {
-            return Some("");
-        }
+        // Compute the end position via `select1(index + 1)` instead of a linear NUL
+        // scan. Each string occupies `data[start_pos .. next_start - 1]` with its
+        // trailing NUL terminator at `next_start - 1`, preserving interior `\0` bytes.
+        let next_start = if index + 1 < self.len {
+            self.rank_select.select1(index + 1).ok()?
+        } else {
+            self.data.len()
+        };
+        let end_pos = next_start.checked_sub(1)?;
+        let bytes = self.data.get(start_pos..end_pos)?;
 
-        // Find the end position (next null terminator)
-        let end_pos = self.data[start_pos..]
-            .iter()
-            .position(|&b| b == 0)
-            .map(|pos| start_pos + pos)?;
-
-        // Convert bytes to string slice
-        std::str::from_utf8(&self.data[start_pos..end_pos]).ok()
+        // SAFETY: `self.data` is only populated in `build_from_strings` from valid
+        // Rust `String` slices, with each string starting at a `1` bit in
+        // `self.rank_select` and ending immediately before its trailing NUL byte at
+        // `next_start - 1`. Therefore `bytes` is always valid UTF-8.
+        Some(unsafe { std::str::from_utf8_unchecked(bytes) })
     }
 
     /// Get the number of strings in the collection
@@ -753,9 +744,29 @@ mod tests {
     }
 
     #[test]
-    fn test_c6_13_zo_sorted_str_vec_rejects_interior_nul_and_range_duplicates() -> Result<()> {
-        let nul_strings = vec!["a\0b".to_string(), "c".to_string()];
-        assert!(ZoSortedStrVec::from_sorted_strings(nul_strings).is_err());
+    fn test_c6_13_zo_sorted_str_vec_embedded_nul_and_range_duplicates() -> Result<()> {
+        // With `select1(i + 1)` boundaries, strings containing `\0` are preserved
+        // intact (no linear NUL scan truncation).
+        let nul_strings = vec![
+            "".to_string(),
+            "\0".to_string(),
+            "\0\0".to_string(),
+            "a\0b".to_string(),
+            "a\0c".to_string(),
+            "b".to_string(),
+        ];
+        let nul_vec = ZoSortedStrVec::from_sorted_strings(nul_strings.clone())?;
+        assert_eq!(nul_vec.len(), nul_strings.len());
+        for (i, expected) in nul_strings.iter().enumerate() {
+            assert_eq!(nul_vec.get(i), Some(expected.as_str()));
+            assert_eq!(nul_vec.binary_search(expected), Ok(i));
+        }
+        // Verify ZOSV serialization round-trips embedded NUL strings intact.
+        let bytes = nul_vec.to_bytes()?;
+        let decoded = ZoSortedStrVec::from_bytes(&bytes)?;
+        let decoded_all: Vec<&str> = decoded.iter().collect();
+        let expected_refs: Vec<&str> = nul_strings.iter().map(String::as_str).collect();
+        assert_eq!(decoded_all, expected_refs);
 
         let dup_strings = vec![
             "a".to_string(),
