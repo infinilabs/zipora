@@ -146,7 +146,7 @@ where
     T: PartialEq,
 {
     fn eq(&self, other: &Self) -> bool {
-        self.item.eq(&other.item)
+        self.item == other.item && self.source_id == other.source_id
     }
 }
 
@@ -157,8 +157,11 @@ where
     T: PartialOrd,
 {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        // Reverse order for min-heap behavior
-        other.item.partial_cmp(&self.item)
+        // Reverse order for min-heap behavior; break ties by smaller source_id first.
+        match other.item.partial_cmp(&self.item) {
+            Some(Ordering::Equal) => other.source_id.partial_cmp(&self.source_id),
+            ord => ord,
+        }
     }
 }
 
@@ -167,8 +170,11 @@ where
     T: Ord,
 {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Reverse order for min-heap behavior
-        other.item.cmp(&self.item)
+        // Reverse order for min-heap behavior; break ties by smaller source_id first.
+        other
+            .item
+            .cmp(&self.item)
+            .then_with(|| other.source_id.cmp(&self.source_id))
     }
 }
 
@@ -704,5 +710,92 @@ mod plan_v2_tail_multiway {
     #[test]
     fn test_v2_multiway_merge_does_not_claim_parallel_support() {
         assert!(!MultiWayMerge::new().supports_parallel());
+    }
+
+    #[test]
+    fn test_multiway_merge_stable_tie_breaking_by_source_id() {
+        #[derive(Debug, Clone)]
+        struct Keyed {
+            key: i32,
+            source: usize,
+            seq: usize,
+        }
+        impl PartialEq for Keyed {
+            fn eq(&self, other: &Self) -> bool {
+                self.key == other.key
+            }
+        }
+        impl Eq for Keyed {}
+        impl PartialOrd for Keyed {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for Keyed {
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.key.cmp(&other.key)
+            }
+        }
+
+        let make_sources = |num_sources: usize| -> Vec<VectorSource<Keyed>> {
+            (0..num_sources)
+                .map(|src| {
+                    let items = vec![
+                        Keyed {
+                            key: 1,
+                            source: src,
+                            seq: 0,
+                        },
+                        Keyed {
+                            key: 1,
+                            source: src,
+                            seq: 1,
+                        },
+                        Keyed {
+                            key: 2,
+                            source: src,
+                            seq: 2,
+                        },
+                        Keyed {
+                            key: 5,
+                            source: src,
+                            seq: 3,
+                        },
+                    ];
+                    VectorSource::new(items)
+                })
+                .collect()
+        };
+
+        let assert_stable = |merged: &[Keyed], num_sources: usize| {
+            let mut expected = Vec::new();
+            for (key, seqs) in [(1, &[0usize, 1][..]), (2, &[2][..]), (5, &[3][..])] {
+                for src in 0..num_sources {
+                    for &seq in seqs {
+                        expected.push((key, src, seq));
+                    }
+                }
+            }
+            let actual: Vec<(i32, usize, usize)> =
+                merged.iter().map(|k| (k.key, k.source, k.seq)).collect();
+            assert_eq!(actual, expected);
+        };
+
+        // Direct heap path (<= 8 sources)
+        let mut merger = MultiWayMerge::new();
+        let merged_6 = merger.merge(make_sources(6)).unwrap();
+        assert_stable(&merged_6, 6);
+
+        // Tournament/many-way path (> 8 sources)
+        let merged_12 = merger.merge(make_sources(12)).unwrap();
+        assert_stable(&merged_12, 12);
+
+        // Hierarchical merge path (> max_merge_ways)
+        let mut hier = MultiWayMerge::with_config(MultiWayMergeConfig {
+            max_merge_ways: 3,
+            ..Default::default()
+        });
+        let merged_10 = hier.merge(make_sources(10)).unwrap();
+        assert_stable(&merged_10, 10);
     }
 }
