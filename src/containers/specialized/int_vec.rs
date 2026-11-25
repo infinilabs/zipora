@@ -337,6 +337,20 @@ pub struct CompressionStats {
 }
 
 impl<T: PackedInt> IntVec<T> {
+    /// Order-preserving sign-bit bias mapping `T::min_value()..=T::max_value()`
+    /// onto `0..=(2^bits - 1)` inside `IntVec` without changing the public
+    /// `PackedInt::to_u64` behavior (`self as u64`). For unsigned `T`,
+    /// `T::min_value().to_u64() == 0` so both helpers compile to no-ops.
+    #[inline(always)]
+    fn encode_biased(value: T) -> u64 {
+        value.to_u64().wrapping_sub(T::min_value().to_u64())
+    }
+
+    #[inline(always)]
+    fn decode_biased(biased: u64) -> T {
+        T::from_u64(biased.wrapping_add(T::min_value().to_u64()))
+    }
+
     /// Create a new empty IntVec
     pub fn new() -> Self {
         Self {
@@ -471,8 +485,8 @@ impl<T: PackedInt> IntVec<T> {
         let mut result = Self::new();
         result.len = values.len();
 
-        // Convert to u64 for analysis
-        let u64_values: Vec<u64> = values.iter().map(|v| v.to_u64()).collect();
+        // Convert to order-preserving biased u64 for analysis and packing
+        let u64_values: Vec<u64> = values.iter().map(|&v| Self::encode_biased(v)).collect();
 
         // 🚀 ADVANCED FAST PATH: For small datasets (≤10K elements), use optimized direct compression
         // This eliminates strategy analysis overhead that dominates small dataset performance
@@ -539,7 +553,7 @@ impl<T: PackedInt> IntVec<T> {
             } => self.get_delta(index, base_val, delta_width, is_uniform, uniform_delta),
         };
 
-        result.map(T::from_u64)
+        result.map(Self::decode_biased)
     }
 
     /// Get the number of elements
@@ -1648,6 +1662,64 @@ mod tests {
                 elapsed < std::time::Duration::from_millis(250),
                 "4,000 tail lookups on 50,000-element non-uniform Delta IntVec took {elapsed:?} (expected < 250ms with sampled prefix checkpoints; O(index) re-summing takes > 500ms)"
             );
+        }
+    }
+
+    #[test]
+    fn test_v2_signed_int_vec_crossing_zero_packs_minimal_bits() {
+        // A permutation of -1000..=1000 (7919 is coprime to 2001), so a Delta strategy cannot
+        // hide the sign handling the way it can on the monotone `-1000..1000`.
+        let vals: Vec<i32> = (0..2001i32).map(|i| (i * 7919) % 2001 - 1000).collect();
+        let v = IntVec::<i32>::from_slice(&vals).unwrap();
+        for (i, &x) in vals.iter().enumerate() {
+            assert_eq!(v.get(i), Some(x));
+        }
+        // No bits-per-element accessor exists: `compression_ratio()` is
+        // (data + index bytes) / (len * size_of::<i32>()), so bits/elem = ratio * 32. The data
+        // buffer adds 8 bytes and rounds up to 16, which is ~0.07 bits/elem here (11-bit packing
+        // reads 11.07); v5.0.0 reads 64.03.
+        let bits_per_elem = v.compression_ratio() * 32.0;
+        assert!(bits_per_elem < 11.5, "{bits_per_elem:.3} bits/elem");
+    }
+
+    #[test]
+    fn test_signed_int_vec_extremes_and_packed_int_to_u64_unchanged() {
+        // Public PackedInt::to_u64 keeps sign-extending semantics.
+        assert_eq!((-1i8).to_u64(), u64::MAX);
+        assert_eq!((-1i16).to_u64(), u64::MAX);
+        assert_eq!((-1i32).to_u64(), u64::MAX);
+        assert_eq!((-1i64).to_u64(), u64::MAX);
+
+        // Extreme signed values round-trip across every signed integer width.
+        let i8_vals = vec![i8::MIN, -100, -1, 0, 1, 100, i8::MAX, -42];
+        let v8 = IntVec::<i8>::from_slice(&i8_vals).unwrap();
+        for (i, &x) in i8_vals.iter().enumerate() {
+            assert_eq!(v8.get(i), Some(x));
+        }
+
+        let i16_vals = vec![i16::MIN, -500, -1, 0, 1, 500, i16::MAX, -1234];
+        let v16 = IntVec::<i16>::from_slice(&i16_vals).unwrap();
+        for (i, &x) in i16_vals.iter().enumerate() {
+            assert_eq!(v16.get(i), Some(x));
+        }
+
+        let i32_vals = vec![i32::MIN, -100_000, -1, 0, 1, 100_000, i32::MAX, -7];
+        let v32 = IntVec::<i32>::from_slice(&i32_vals).unwrap();
+        for (i, &x) in i32_vals.iter().enumerate() {
+            assert_eq!(v32.get(i), Some(x));
+        }
+
+        let i64_vals = vec![i64::MIN, -1_000_000_000_000, -1, 0, 1, i64::MAX, -99];
+        let v64 = IntVec::<i64>::from_slice(&i64_vals).unwrap();
+        for (i, &x) in i64_vals.iter().enumerate() {
+            assert_eq!(v64.get(i), Some(x));
+        }
+
+        // Signed sorted sequence crossing zero should also round-trip accurately.
+        let sorted_i64: Vec<i64> = (-500..=500).collect();
+        let vs = IntVec::<i64>::from_slice(&sorted_i64).unwrap();
+        for (i, &x) in sorted_i64.iter().enumerate() {
+            assert_eq!(vs.get(i), Some(x));
         }
     }
 }
