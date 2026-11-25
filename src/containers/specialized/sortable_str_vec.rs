@@ -12,6 +12,7 @@ use crate::error::{Result, ZiporaError};
 use std::cmp::Ordering;
 use std::env;
 use std::mem;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 /// CompactEntry: 8-byte entry structure for extreme memory efficiency
@@ -89,8 +90,12 @@ impl PartialEq for CompactEntry {
 
 impl Eq for CompactEntry {}
 
-/// Runtime configuration for performance tuning
-#[derive(Debug, Clone)]
+/// Runtime configuration for performance tuning.
+///
+/// Environment variables are read once on first use via [`DEFAULT_SORT_CONFIG`];
+/// changes to the process environment after the first `SortableStrVec` is
+/// constructed are ignored.
+#[derive(Debug, Clone, Copy)]
 struct SortConfig {
     /// Minimum string length to use radix sort
     _radix_threshold: usize,
@@ -104,8 +109,10 @@ struct SortConfig {
     _parallel_threshold: usize,
 }
 
-impl Default for SortConfig {
-    fn default() -> Self {
+static DEFAULT_SORT_CONFIG: LazyLock<SortConfig> = LazyLock::new(SortConfig::from_env);
+
+impl SortConfig {
+    fn from_env() -> Self {
         Self {
             // Match exact environment variable and default behavior
             // Default to u32::MAX to disable radix sort (prefer comparison sort)
@@ -131,6 +138,13 @@ impl Default for SortConfig {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(10000),
         }
+    }
+}
+
+impl Default for SortConfig {
+    #[inline]
+    fn default() -> Self {
+        *DEFAULT_SORT_CONFIG
     }
 }
 
@@ -190,7 +204,7 @@ impl Clone for SortableStrVec {
         cloned.sorted_indices = self.sorted_indices.clone();
         cloned.is_sorted = self.is_sorted;
         cloned.sort_mode = self.sort_mode;
-        cloned.config = self.config.clone();
+        cloned.config = self.config;
         cloned.stats = self.stats.clone();
         // Don't clone AtomicUsize, start fresh
         cloned.seq_counter = AtomicUsize::new(self.seq_counter.load(AtomicOrdering::Relaxed));
@@ -200,12 +214,20 @@ impl Clone for SortableStrVec {
 }
 
 impl SortableStrVec {
-    /// Create a new empty SortableStrVec
+    /// Create a new empty SortableStrVec.
+    ///
+    /// Tuning environment variables (`SORTABLE_STRVEC_MIN_RADIX_LEN`,
+    /// `SortableStrVec_minRadixSortStrLen`, `SORTABLE_CACHE_BLOCK`,
+    /// `SORTABLE_PREFETCH`, `SORTABLE_PARALLEL`, `SORTABLE_PARALLEL_THRESHOLD`)
+    /// are read once on first use; subsequent environment changes are ignored.
     pub fn new() -> Self {
         Self::with_capacity(0)
     }
 
-    /// Create a SortableStrVec with initial capacity
+    /// Create a SortableStrVec with initial capacity.
+    ///
+    /// Tuning environment variables are cached on first use; subsequent
+    /// environment changes are ignored.
     pub fn with_capacity(capacity: usize) -> Self {
         // Pre-allocate arena with reasonable initial size
         let arena_capacity = capacity * 16; // Assume ~16 bytes per string average
