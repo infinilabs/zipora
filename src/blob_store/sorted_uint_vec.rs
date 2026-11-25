@@ -568,122 +568,34 @@ impl SortedUintVec {
         }
 
         // A field spanning more than 64 bits (bit_shift + bit_width > 64)
-        // does not fit the single u64 the BMI2 paths load; the portable
-        // path widens to u128.
+        // does not fit in a single u64 load; the portable path widens to u128.
         if bytes_needed > 8 {
             return self.extract_bits_portable(data, bit_offset, bit_width);
         }
 
-        // Use enhanced BMI2 instructions if available for efficient bit extraction
-        #[cfg(target_arch = "x86_64")]
-        {
-            if self.config.use_simd && is_x86_feature_detected!("bmi2") {
-                // Use advanced BMI2 for better performance on modern CPUs
-                if bit_width <= 32 && is_x86_feature_detected!("bmi1") {
-                    return self.extract_bits_advanced_bmi2(data, bit_offset, bit_width);
-                } else {
-                    return self.extract_bits_bmi2(data, bit_offset, bit_width);
-                }
-            }
-        }
-
-        // Fallback to portable bit manipulation
-        self.extract_bits_portable(data, bit_offset, bit_width)
-    }
-
-    /// BMI2-accelerated bit extraction using BEXTR instruction
-    ///
-    /// Enhanced with advanced optimizations:
-    /// - Compiler-specific tuning for optimal assembly generation
-    /// - Prefetch hints for cache line optimization
-    /// - Multiple extraction strategies based on data patterns
-    #[cfg(target_arch = "x86_64")]
-    fn extract_bits_bmi2(&self, data: &[u8], bit_offset: usize, bit_width: u8) -> Result<u64> {
-        let byte_offset = bit_offset / 8;
-        let bit_shift = bit_offset % 8;
-
-        // Prefetch next cache line for sequential access patterns
-        if byte_offset + 64 < data.len() {
-            // SAFETY: byte_offset + 64 < data.len() check guarantees pointer is within allocated buffer
-            unsafe {
-                std::arch::x86_64::_mm_prefetch(
-                    data.as_ptr().add(byte_offset + 64) as *const i8,
-                    std::arch::x86_64::_MM_HINT_T0,
-                );
-            }
-        }
-
-        // Read 8 bytes as u64 for BEXTR
-        let mut bytes = [0u8; 8];
+        // Fast contiguous bit-field extraction via shift + mask (no runtime
+        // CPU feature checks or BMI2 PEXT/BEXTR overhead).
         let src = data
             .get(byte_offset..)
             .ok_or_else(|| ZiporaError::invalid_data("bit extraction out of bounds"))?;
-        let copy_len = src.len().min(8);
-        bytes[..copy_len].copy_from_slice(&src[..copy_len]); // D10.1: in-bounds (copy_len <= 8 and copy_len <= src.len())
-
-        let mut value = u64::from_le_bytes(bytes);
-
-        // Enhanced BMI2 extraction with compiler-specific optimizations
-        // SAFETY: BMI2 _bextr_u64 is a safe intrinsic for bit field extraction
-        unsafe {
-            // Use BEXTR for efficient bit field extraction
-            value = std::arch::x86_64::_bextr_u64(value, bit_shift as u32, bit_width as u32);
-
-            // Additional optimization for GCC/Clang compilers
-            #[cfg(target_env = "gnu")]
-            {
-                // Hint to compiler for optimal assembly generation
-                std::hint::black_box(&value);
+        let raw = if let Some(chunk) = src.first_chunk::<8>() {
+            u64::from_le_bytes(*chunk)
+        } else {
+            let mut bytes = [0u8; 8];
+            if let Some(dst) = bytes.get_mut(..src.len()) {
+                dst.copy_from_slice(src);
             }
-        }
-
-        Ok(value)
+            u64::from_le_bytes(bytes)
+        };
+        let mask = if bit_width == 64 {
+            u64::MAX
+        } else {
+            (1u64 << bit_width) - 1
+        };
+        Ok((raw >> bit_shift) & mask)
     }
 
-    /// Enhanced BMI2 acceleration with PDEP/PEXT optimizations
-    ///
-    /// Implements advanced bit manipulation patterns:
-    /// - PDEP for parallel bit deposit operations
-    /// - PEXT for parallel bit extraction  
-    /// - TZCNT for trailing zero count optimization
-    #[cfg(target_arch = "x86_64")]
-    fn extract_bits_advanced_bmi2(
-        &self,
-        data: &[u8],
-        bit_offset: usize,
-        bit_width: u8,
-    ) -> Result<u64> {
-        if !is_x86_feature_detected!("bmi2") {
-            return self.extract_bits_portable(data, bit_offset, bit_width);
-        }
-
-        let byte_offset = bit_offset / 8;
-        let bit_shift = bit_offset % 8;
-
-        // Read aligned 8-byte chunk
-        let mut bytes = [0u8; 8];
-        let src = data
-            .get(byte_offset..)
-            .ok_or_else(|| ZiporaError::invalid_data("bit extraction out of bounds"))?;
-        let copy_len = src.len().min(8);
-        bytes[..copy_len].copy_from_slice(&src[..copy_len]); // D10.1: in-bounds (copy_len <= 8 and copy_len <= src.len())
-
-        let raw_value = u64::from_le_bytes(bytes);
-
-        // SAFETY: BMI2 _pext_u64 and bit manipulation intrinsics are safe
-        unsafe {
-            // Create extraction mask using PDEP
-            let mask = (1u64 << bit_width) - 1;
-            let shifted_mask = mask << bit_shift;
-
-            // Extract using PEXT (Parallel Bit Extract)
-            let extracted = std::arch::x86_64::_pext_u64(raw_value, shifted_mask);
-
-            Ok(extracted)
-        }
-    }
-
-    /// Portable bit extraction fallback
+    /// Portable bit extraction fallback (supports 9-byte straddling fields up to 64 bits)
     fn extract_bits_portable(&self, data: &[u8], bit_offset: usize, bit_width: u8) -> Result<u64> {
         let byte_offset = bit_offset / 8;
         let bit_shift = bit_offset % 8;
@@ -1316,14 +1228,10 @@ mod tests {
         let value = vec.extract_bits_portable(&data, 8, 8).unwrap();
         assert_eq!(value, 0b11001010); // Second byte
 
-        // Test BMI2 extraction if available
-        #[cfg(target_arch = "x86_64")]
-        {
-            if is_x86_feature_detected!("bmi2") {
-                let bmi2_value = vec.extract_bits_advanced_bmi2(&data, 4, 4).unwrap();
-                assert_eq!(bmi2_value, 0b1011);
-            }
-        }
+        // Test fast shift+mask extraction matches portable fallback
+        assert_eq!(vec.extract_bits(&data, 0, 8).unwrap(), 0b10110110);
+        assert_eq!(vec.extract_bits(&data, 4, 4).unwrap(), 0b1011);
+        assert_eq!(vec.extract_bits(&data, 8, 8).unwrap(), 0b11001010);
     }
 
     /// A field wider than 56 bits at a non-byte-aligned offset spans 9 bytes.
