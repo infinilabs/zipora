@@ -7,10 +7,35 @@
 use crate::error::{Result, ZiporaError};
 use crate::simd::{AdaptiveSimdSelector, Operation};
 use std::alloc::{self, Layout};
+use std::cell::Cell;
 use std::mem;
 use std::ptr::{self, NonNull};
 use std::slice;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Sample adaptive-SIMD telemetry at most once per 4,096 fast-path bulk calls,
+/// keeping `Instant::now()` and the global `RwLock` out of the per-call hot path.
+const PERF_SAMPLE_MASK: u32 = 4096 - 1;
+
+#[inline]
+fn should_sample_perf() -> bool {
+    thread_local! {
+        static SAMPLE_COUNTER: Cell<u32> = const { Cell::new(0) };
+    }
+    SAMPLE_COUNTER.with(|counter| {
+        let next = counter.get().wrapping_add(1);
+        counter.set(next);
+        (next & PERF_SAMPLE_MASK) == 0
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn record_sampled_perf(op: Operation, byte_len: usize, elapsed: Duration, elements: u64) {
+    let selector = AdaptiveSimdSelector::global();
+    let _ = selector.select_optimal_impl(op, byte_len, None);
+    selector.monitor_performance(op, elapsed, elements);
+}
 
 /// Check that a pointer is properly aligned for type T
 #[inline]
@@ -844,15 +869,7 @@ impl<T> FastVec<T> {
 
         // Adaptive SIMD selection for optimal implementation
         if is_simd_safe::<T>() && is_simd_beneficial::<T>(range_len) {
-            let selector = AdaptiveSimdSelector::global();
-            let _ = selector.select_optimal_impl(
-                Operation::MemZero,
-                range_len.saturating_mul(mem::size_of::<T>()),
-                None, // No density for fill operations
-            );
-
-            // Monitor performance for adaptive optimization
-            let start_time = Instant::now();
+            let start_time = should_sample_perf().then(Instant::now);
 
             let range_slice = &mut self.as_mut_slice()[start..end];
             if range_len >= PREFETCH_DISTANCE * 8 {
@@ -860,12 +877,14 @@ impl<T> FastVec<T> {
             }
             range_slice.fill(value);
 
-            // Record performance for monitoring
-            selector.monitor_performance(
-                Operation::MemZero,
-                start_time.elapsed(),
-                range_len as u64,
-            );
+            if let Some(t0) = start_time {
+                record_sampled_perf(
+                    Operation::MemZero,
+                    range_len.saturating_mul(mem::size_of::<T>()),
+                    t0.elapsed(),
+                    range_len as u64,
+                );
+            }
         } else {
             // Standard fill for small ranges or non-Copy types
             let range_slice = &mut self.as_mut_slice()[start..end];
@@ -909,15 +928,7 @@ impl<T> FastVec<T> {
 
         // Adaptive SIMD selection for optimal copy implementation
         if is_simd_safe::<T>() && is_simd_beneficial::<T>(src.len()) {
-            let selector = AdaptiveSimdSelector::global();
-            let _ = selector.select_optimal_impl(
-                Operation::Copy,
-                std::mem::size_of_val(src),
-                None, // No density for copy operations
-            );
-
-            // Monitor performance for adaptive optimization
-            let start_time = Instant::now();
+            let start_time = should_sample_perf().then(Instant::now);
 
             if src.len() >= PREFETCH_DISTANCE * 8 {
                 PrefetchOps::prefetch_range(src.as_ptr(), src.len(), PREFETCH_DISTANCE);
@@ -928,8 +939,14 @@ impl<T> FastVec<T> {
                 ptr::copy_nonoverlapping(src.as_ptr(), self.as_mut_ptr(), src.len());
             }
 
-            // Record performance for monitoring
-            selector.monitor_performance(Operation::Copy, start_time.elapsed(), src.len() as u64);
+            if let Some(t0) = start_time {
+                record_sampled_perf(
+                    Operation::Copy,
+                    std::mem::size_of_val(src),
+                    t0.elapsed(),
+                    src.len() as u64,
+                );
+            }
         } else {
             // Standard copy for small slices or non-Copy types
             // SAFETY: src.len() <= self.cap after ensure_capacity, self.ptr is Some, and src is disjoint from self.
@@ -964,15 +981,7 @@ impl<T> FastVec<T> {
 
         // Adaptive SIMD selection for optimal extend implementation
         if is_simd_safe::<T>() && is_simd_beneficial::<T>(src.len()) {
-            let selector = AdaptiveSimdSelector::global();
-            let _ = selector.select_optimal_impl(
-                Operation::Copy,
-                std::mem::size_of_val(src),
-                None, // No density for extend operations
-            );
-
-            // Monitor performance for adaptive optimization
-            let start_time = Instant::now();
+            let start_time = should_sample_perf().then(Instant::now);
 
             if src.len() >= PREFETCH_DISTANCE * 8 {
                 PrefetchOps::prefetch_range(src.as_ptr(), src.len(), PREFETCH_DISTANCE);
@@ -983,8 +992,14 @@ impl<T> FastVec<T> {
                 ptr::copy_nonoverlapping(src.as_ptr(), self.as_mut_ptr().add(old_len), src.len());
             }
 
-            // Record performance for monitoring
-            selector.monitor_performance(Operation::Copy, start_time.elapsed(), src.len() as u64);
+            if let Some(t0) = start_time {
+                record_sampled_perf(
+                    Operation::Copy,
+                    std::mem::size_of_val(src),
+                    t0.elapsed(),
+                    src.len() as u64,
+                );
+            }
         } else {
             // Standard copy for small slices or non-Copy types
             // SAFETY: old_len + src.len() <= self.cap after reserve, self.ptr is Some, and src is disjoint from self.
