@@ -312,6 +312,8 @@ pub struct ReplaceSelectSort<T, F = fn(&T, &T) -> Ordering> {
     instance_id: String,
     /// Intermediate merge files created so far; numbers the next one.
     merge_files_created: usize,
+    /// Reusable serialization buffer shared across `write_element` calls.
+    ser_buf: Vec<u8>,
     _phantom: PhantomData<T>,
 }
 
@@ -362,6 +364,7 @@ where
             temp_files: Vec::new(),
             instance_id,
             merge_files_created: 0,
+            ser_buf: Vec::new(),
             _phantom: PhantomData,
         }
     }
@@ -603,33 +606,31 @@ where
 
     /// Write an element to the temporary file
     fn write_element<W: Write>(&mut self, writer: &mut W, element: &T) -> Result<()> {
-        let serialized = bincode::serialize(element)
+        self.ser_buf.clear();
+        bincode::serialize_into(&mut self.ser_buf, element)
             .map_err(|e| ZiporaError::io_error(format!("Serialization failed: {}", e)))?;
 
-        let size_bytes = serialized.len().to_le_bytes();
+        let size_bytes = self.ser_buf.len().to_le_bytes();
         writer
             .write_all(&size_bytes)
             .map_err(|e| ZiporaError::io_error(format!("Failed to write size: {}", e)))?;
 
         writer
-            .write_all(&serialized)
+            .write_all(&self.ser_buf)
             .map_err(|e| ZiporaError::io_error(format!("Failed to write data: {}", e)))?;
 
-        self.stats.temp_bytes_written += size_bytes.len() + serialized.len();
+        self.stats.temp_bytes_written += size_bytes.len() + self.ser_buf.len();
         Ok(())
     }
 
-    /// Flush a run file's buffer and sync the file to disk.
-    fn sync_run_file(mut writer: BufWriter<File>) -> Result<()> {
+    /// Flush a temporary run file's buffer.
+    ///
+    /// Temp runs are ephemeral and removed after merging, so flushing the
+    /// `BufWriter` is sufficient without an OS `sync_all()` fsync barrier.
+    fn flush_run_file(mut writer: BufWriter<File>) -> Result<()> {
         writer
             .flush()
-            .map_err(|e| ZiporaError::io_error(format!("Failed to flush temp file: {}", e)))?;
-        // Ensure data is synced to disk
-        writer
-            .into_inner()
-            .map_err(|e| ZiporaError::io_error(format!("Failed to unwrap buffered writer: {}", e)))?
-            .sync_all()
-            .map_err(|e| ZiporaError::io_error(format!("Failed to sync temp file: {}", e)))
+            .map_err(|e| ZiporaError::io_error(format!("Failed to flush temp file: {}", e)))
     }
 
     /// Finish the current run and add it to the temp files list
@@ -640,7 +641,7 @@ where
         items_count: usize,
     ) -> Result<()> {
         if let Some(w) = writer.take() {
-            Self::sync_run_file(w)?;
+            Self::flush_run_file(w)?;
         }
 
         // Verify file exists and has the expected size before adding to temp files
@@ -746,7 +747,7 @@ where
         if let Some(err) = read_error.borrow_mut().take() {
             return Err(err);
         }
-        Self::sync_run_file(writer)?;
+        Self::flush_run_file(writer)?;
         Ok(run)
     }
 
