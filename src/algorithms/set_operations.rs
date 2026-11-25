@@ -132,24 +132,25 @@ impl SetOperations {
         let mut current_values: Vec<Option<T>> = iterators.iter_mut().map(|it| it.next()).collect();
 
         loop {
-            // Find the minimum value among all current values
+            // Find the minimum value among all current values and record the
+            // matching way indices directly in a bit mask (zero heap allocations).
             let mut min_value: Option<&T> = None;
-            let mut min_indices = Vec::new();
+            let mut min_mask = 0u32;
 
             for (idx, value) in current_values.iter().enumerate() {
                 if let Some(val) = value {
                     match min_value {
                         None => {
                             min_value = Some(val);
-                            min_indices = vec![idx];
+                            min_mask = 1u32 << idx;
                         }
                         Some(min_val) => match val.cmp(min_val) {
                             Ordering::Less => {
                                 min_value = Some(val);
-                                min_indices = vec![idx];
+                                min_mask = 1u32 << idx;
                             }
                             Ordering::Equal => {
-                                min_indices.push(idx);
+                                min_mask |= 1u32 << idx;
                             }
                             Ordering::Greater => {}
                         },
@@ -163,19 +164,11 @@ impl SetOperations {
                 None => break,
             };
 
-            // Create bit mask for ways that have this minimum value
-            let mut current_mask = 0u32;
-            for &idx in &min_indices {
-                current_mask |= 1u32 << idx;
-            }
-
-            // If all ways have this value, add to intersection
-            if current_mask == full_mask {
-                result.push(min_val.clone());
-            }
-
             // Advance iterators that had the minimum value, skipping intra-way duplicates
-            for &idx in &min_indices {
+            let mut remaining = min_mask;
+            while remaining != 0 {
+                let idx = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
                 loop {
                     let next_val = iterators[idx].next();
                     let is_dup = next_val.as_ref() == Some(&min_val);
@@ -185,6 +178,11 @@ impl SetOperations {
                         break;
                     }
                 }
+            }
+
+            // If all ways have this value, add to intersection
+            if min_mask == full_mask {
+                result.push(min_val);
             }
         }
 
