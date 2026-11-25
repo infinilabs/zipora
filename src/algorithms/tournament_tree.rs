@@ -382,7 +382,7 @@ where
         }
 
         let winner_way = self.winner;
-        let result = self.ways[winner_way].current.clone();
+        let result = self.ways[winner_way].current.take();
 
         if let Some(val) = result {
             // Advance the winner stream
@@ -401,10 +401,20 @@ where
         Ok(self.pop_with_way()?.map(|(_, val)| val))
     }
 
-    /// Check if the tournament tree is empty (all ways exhausted)
+    /// Check if the tournament tree is empty (all ways exhausted).
+    ///
+    /// O(1) once initialized (the current winner is exhausted iff every way is
+    /// exhausted); falls back to an O(k) scan before `initialize()` or after
+    /// `add_way()` invalidates `winner`.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.ways.iter().all(|way| way.is_exhausted())
+        if !self.initialized {
+            self.ways.iter().all(|way| way.is_exhausted())
+        } else {
+            self.ways.is_empty()
+                || self.winner >= self.ways.len()
+                || self.ways[self.winner].is_exhausted()
+        }
     }
 
     /// Merge all input streams into the output
