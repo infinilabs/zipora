@@ -268,15 +268,19 @@ struct LruNode<K, V> {
 
 impl<K, V> LruNode<K, V> {
     /// Create a new LRU node
-    fn new(key: K, value: V, hash: u64) -> Self {
+    fn new(key: K, value: V, hash: u64, track_access: bool) -> Self {
         Self {
             key,
             value,
             prev: AtomicU32::new(INVALID_NODE),
             next: AtomicU32::new(INVALID_NODE),
             _hash: hash,
-            access_count: AtomicU32::new(1),
-            last_access: AtomicU64::new(Self::current_timestamp()),
+            access_count: AtomicU32::new(if track_access { 1 } else { 0 }),
+            last_access: AtomicU64::new(if track_access {
+                Self::current_timestamp()
+            } else {
+                0
+            }),
             is_valid: true,
         }
     }
@@ -408,17 +412,21 @@ impl LruList {
     }
 
     /// Move node to head (mark as most recently used)
-    fn move_to_head<K, V>(&self, nodes: &mut [LruNode<K, V>], node_idx: u32) {
-        // If already at head, just update access info
+    fn move_to_head<K, V>(&self, nodes: &mut [LruNode<K, V>], node_idx: u32, track_access: bool) {
+        // If already at head, just update access info when tracking is enabled
         // ORDERING: Serialized by the exclusive `nodes: &mut` write lock.
         if self.head.load(Ordering::Relaxed) == node_idx {
-            nodes[node_idx as usize].update_access();
+            if track_access {
+                nodes[node_idx as usize].update_access();
+            }
             return;
         }
 
         self.remove(nodes, node_idx);
         self.insert_head(nodes, node_idx);
-        nodes[node_idx as usize].update_access();
+        if track_access {
+            nodes[node_idx as usize].update_access();
+        }
     }
 
     /// Get least recently used node index
@@ -623,7 +631,8 @@ where
         }
 
         // Move to head of LRU list (mark as most recently used)
-        self.lru_list.move_to_head(&mut nodes, node_idx);
+        self.lru_list
+            .move_to_head(&mut nodes, node_idx, self.config.enable_access_tracking);
 
         let value = nodes[node_idx as usize].value.clone();
 
@@ -652,7 +661,11 @@ where
                     .map_err(|_| ZiporaError::out_of_memory(0))?;
                 if (node_idx as usize) < nodes.len() && nodes[node_idx as usize].is_valid {
                     let old_value = std::mem::replace(&mut nodes[node_idx as usize].value, value);
-                    self.lru_list.move_to_head(&mut nodes, node_idx);
+                    self.lru_list.move_to_head(
+                        &mut nodes,
+                        node_idx,
+                        self.config.enable_access_tracking,
+                    );
 
                     if self.config.enable_statistics {
                         self.stats.record_put();
@@ -699,7 +712,11 @@ where
                 && nodes[existing_idx as usize].is_valid
             {
                 let old_value = std::mem::replace(&mut nodes[existing_idx as usize].value, value);
-                self.lru_list.move_to_head(&mut nodes, existing_idx);
+                self.lru_list.move_to_head(
+                    &mut nodes,
+                    existing_idx,
+                    self.config.enable_access_tracking,
+                );
                 drop(nodes);
                 drop(hash_map);
                 if let Ok(mut free_nodes) = self.free_nodes.lock() {
@@ -711,7 +728,8 @@ where
                 return Ok(Some(old_value));
             }
 
-            nodes[node_idx as usize] = LruNode::new(key.clone(), value, hash);
+            nodes[node_idx as usize] =
+                LruNode::new(key.clone(), value, hash, self.config.enable_access_tracking);
             self.lru_list.insert_head(&mut nodes, node_idx);
             if self.config.enable_statistics {
                 self.stats
@@ -1223,5 +1241,43 @@ mod tests {
             cache.put(i, format!("v{i}")).unwrap();
         }
         assert_eq!(cache.len(), 4);
+    }
+
+    #[test]
+    fn test_access_tracking_flag_gates_timestamp_queries() {
+        let mut no_track_cfg = LruMapConfig::performance_optimized();
+        no_track_cfg.capacity = 4;
+        no_track_cfg.enable_access_tracking = false;
+        let cache = LruMap::with_config(no_track_cfg).unwrap();
+
+        cache.put(1, "a".to_string()).unwrap();
+        cache.put(2, "b".to_string()).unwrap();
+        assert_eq!(cache.get(&1), Some("a".to_string()));
+        cache.put(1, "a2".to_string()).unwrap();
+
+        {
+            let nodes = cache.nodes.read().unwrap();
+            for node in nodes.iter().filter(|n| n.is_valid) {
+                assert_eq!(node.last_access.load(Ordering::Relaxed), 0);
+                assert_eq!(node.access_count.load(Ordering::Relaxed), 0);
+            }
+        }
+
+        let track_cfg = LruMapConfig {
+            capacity: 4,
+            enable_access_tracking: true,
+            ..Default::default()
+        };
+        let tracked = LruMap::with_config(track_cfg).unwrap();
+        tracked.put(1, "a".to_string()).unwrap();
+        assert_eq!(tracked.get(&1), Some("a".to_string()));
+
+        {
+            let nodes = tracked.nodes.read().unwrap();
+            let valid: Vec<_> = nodes.iter().filter(|n| n.is_valid).collect();
+            assert_eq!(valid.len(), 1);
+            assert!(valid[0].last_access.load(Ordering::Relaxed) > 0);
+            assert_eq!(valid[0].access_count.load(Ordering::Relaxed), 2);
+        }
     }
 }
