@@ -18,39 +18,138 @@ const FREE_LIST_NIL: u32 = u32::MAX;
 // Flag bit in MetaInfo::flags indicating this final node has a 1-slot value offset into `CsppTrie::values`.
 const HAS_VAL_SLOT: u8 = 0x40;
 
-/// Fast inline equality check for short byte slices (trie zpaths).
+/// Fast inline equality check for trie zpaths (up to `MAX_ZPATH = 254` bytes).
 ///
-/// Avoids calling libc `bcmp` on 1–32 byte zpaths, keeping `CsppTrie::lookup`
-/// a register-clean leaf function without caller-saved register spills.
+/// Avoids calling libc `bcmp` (which clobbers caller-saved registers in
+/// `CsppTrie::lookup`), using SIMD 32/64-byte loops on x86_64 for long zpaths
+/// and overlapping word reads for short zpaths.
 #[inline(always)]
 fn bytes_eq_short(a: &[u8], b: &[u8]) -> bool {
-    debug_assert_eq!(a.len(), b.len());
     let len = a.len();
+    if len != b.len() {
+        return false;
+    }
     let pa = a.as_ptr();
     let pb = b.as_ptr();
-    // SAFETY: `a` and `b` both have length `len`, so every unaligned read
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: `a.len() == b.len() == len` checked above, so every unaligned
+        // load below stays strictly within `0..len`; AVX2 and SSE2 are
+        // guaranteed by `target_feature = "avx2"`.
+        unsafe {
+            if len >= 32 {
+                let zero = _mm256_setzero_si256();
+                let mut off = 0usize;
+                while off + 64 < len {
+                    let a0 = _mm256_loadu_si256(pa.add(off) as *const __m256i);
+                    let b0 = _mm256_loadu_si256(pb.add(off) as *const __m256i);
+                    let a1 = _mm256_loadu_si256(pa.add(off + 32) as *const __m256i);
+                    let b1 = _mm256_loadu_si256(pb.add(off + 32) as *const __m256i);
+                    let diff = _mm256_or_si256(_mm256_xor_si256(a0, b0), _mm256_xor_si256(a1, b1));
+                    if _mm256_movemask_epi8(_mm256_cmpeq_epi8(diff, zero)) != -1 {
+                        return false;
+                    }
+                    off += 64;
+                }
+                if off + 32 < len {
+                    let a0 = _mm256_loadu_si256(pa.add(off) as *const __m256i);
+                    let b0 = _mm256_loadu_si256(pb.add(off) as *const __m256i);
+                    if _mm256_movemask_epi8(_mm256_cmpeq_epi8(a0, b0)) != -1 {
+                        return false;
+                    }
+                }
+                let at = _mm256_loadu_si256(pa.add(len - 32) as *const __m256i);
+                let bt = _mm256_loadu_si256(pb.add(len - 32) as *const __m256i);
+                return _mm256_movemask_epi8(_mm256_cmpeq_epi8(at, bt)) == -1;
+            }
+            if len >= 16 {
+                let a0 = _mm_loadu_si128(pa as *const __m128i);
+                let b0 = _mm_loadu_si128(pb as *const __m128i);
+                let a1 = _mm_loadu_si128(pa.add(len - 16) as *const __m128i);
+                let b1 = _mm_loadu_si128(pb.add(len - 16) as *const __m128i);
+                let diff = _mm_or_si128(_mm_xor_si128(a0, b0), _mm_xor_si128(a1, b1));
+                return _mm_movemask_epi8(_mm_cmpeq_epi8(diff, _mm_setzero_si128())) == 0xFFFF;
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        not(target_feature = "avx2")
+    ))]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: `a.len() == b.len() == len` checked above, so every unaligned
+        // load below stays strictly within `0..len`; SSE2 is baseline on x86_64
+        // (and natively executed by Miri).
+        unsafe {
+            if len >= 32 {
+                let zero = _mm_setzero_si128();
+                let mut off = 0usize;
+                while off + 64 < len {
+                    let a0 = _mm_loadu_si128(pa.add(off) as *const __m128i);
+                    let b0 = _mm_loadu_si128(pb.add(off) as *const __m128i);
+                    let a1 = _mm_loadu_si128(pa.add(off + 16) as *const __m128i);
+                    let b1 = _mm_loadu_si128(pb.add(off + 16) as *const __m128i);
+                    let a2 = _mm_loadu_si128(pa.add(off + 32) as *const __m128i);
+                    let b2 = _mm_loadu_si128(pb.add(off + 32) as *const __m128i);
+                    let a3 = _mm_loadu_si128(pa.add(off + 48) as *const __m128i);
+                    let b3 = _mm_loadu_si128(pb.add(off + 48) as *const __m128i);
+                    let d01 = _mm_or_si128(_mm_xor_si128(a0, b0), _mm_xor_si128(a1, b1));
+                    let d23 = _mm_or_si128(_mm_xor_si128(a2, b2), _mm_xor_si128(a3, b3));
+                    let diff = _mm_or_si128(d01, d23);
+                    if _mm_movemask_epi8(_mm_cmpeq_epi8(diff, zero)) != 0xFFFF {
+                        return false;
+                    }
+                    off += 64;
+                }
+                if off + 32 < len {
+                    let a0 = _mm_loadu_si128(pa.add(off) as *const __m128i);
+                    let b0 = _mm_loadu_si128(pb.add(off) as *const __m128i);
+                    let a1 = _mm_loadu_si128(pa.add(off + 16) as *const __m128i);
+                    let b1 = _mm_loadu_si128(pb.add(off + 16) as *const __m128i);
+                    let diff = _mm_or_si128(_mm_xor_si128(a0, b0), _mm_xor_si128(a1, b1));
+                    if _mm_movemask_epi8(_mm_cmpeq_epi8(diff, zero)) != 0xFFFF {
+                        return false;
+                    }
+                }
+                let a0 = _mm_loadu_si128(pa.add(len - 32) as *const __m128i);
+                let b0 = _mm_loadu_si128(pb.add(len - 32) as *const __m128i);
+                let a1 = _mm_loadu_si128(pa.add(len - 16) as *const __m128i);
+                let b1 = _mm_loadu_si128(pb.add(len - 16) as *const __m128i);
+                let diff = _mm_or_si128(_mm_xor_si128(a0, b0), _mm_xor_si128(a1, b1));
+                return _mm_movemask_epi8(_mm_cmpeq_epi8(diff, zero)) == 0xFFFF;
+            }
+            if len >= 16 {
+                let a0 = _mm_loadu_si128(pa as *const __m128i);
+                let b0 = _mm_loadu_si128(pb as *const __m128i);
+                let a1 = _mm_loadu_si128(pa.add(len - 16) as *const __m128i);
+                let b1 = _mm_loadu_si128(pb.add(len - 16) as *const __m128i);
+                let diff = _mm_or_si128(_mm_xor_si128(a0, b0), _mm_xor_si128(a1, b1));
+                return _mm_movemask_epi8(_mm_cmpeq_epi8(diff, _mm_setzero_si128())) == 0xFFFF;
+            }
+        }
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    {
+        if len > 16 {
+            return a == b;
+        }
+    }
+
+    // SAFETY: `a.len() == b.len() == len` checked above, so every unaligned read
     // below stays strictly within `0..len`.
     unsafe {
         if len >= 8 {
-            if len <= 16 {
-                let a0 = std::ptr::read_unaligned(pa as *const u64);
-                let b0 = std::ptr::read_unaligned(pb as *const u64);
-                let a1 = std::ptr::read_unaligned(pa.add(len - 8) as *const u64);
-                let b1 = std::ptr::read_unaligned(pb.add(len - 8) as *const u64);
-                return ((a0 ^ b0) | (a1 ^ b1)) == 0;
-            }
-            let mut off = 0usize;
-            while off + 8 <= len {
-                let aw = std::ptr::read_unaligned(pa.add(off) as *const u64);
-                let bw = std::ptr::read_unaligned(pb.add(off) as *const u64);
-                if aw != bw {
-                    return false;
-                }
-                off += 8;
-            }
-            let a_tail = std::ptr::read_unaligned(pa.add(len - 8) as *const u64);
-            let b_tail = std::ptr::read_unaligned(pb.add(len - 8) as *const u64);
-            return a_tail == b_tail;
+            let a0 = std::ptr::read_unaligned(pa as *const u64);
+            let b0 = std::ptr::read_unaligned(pb as *const u64);
+            let a1 = std::ptr::read_unaligned(pa.add(len - 8) as *const u64);
+            let b1 = std::ptr::read_unaligned(pb.add(len - 8) as *const u64);
+            return ((a0 ^ b0) | (a1 ^ b1)) == 0;
         }
         if len >= 4 {
             let a0 = std::ptr::read_unaligned(pa as *const u32);
@@ -1230,25 +1329,33 @@ impl CsppTrie {
             let rank_src = self.mempool.as_ptr().add(curr as usize + 1) as *const u8;
             std::ptr::copy_nonoverlapping(rank_src, rank_prefix.as_mut_ptr(), 4);
         }
-        let mut old_children = std::mem::MaybeUninit::<[u32; 257]>::uninit();
-        let old_children_ptr = old_children.as_mut_ptr() as *mut u32;
-        debug_assert!(old_n < 257);
-        for i in 0..old_n {
-            // SAFETY: cnt_type=8 children at slots 10+, i < old_n <= 256 < 257.
-            unsafe {
-                *old_children_ptr.add(i) = self.mempool.get_unchecked(curr as usize + 10 + i).child;
-            }
+        assert!(
+            old_n < 256,
+            "add_state_move_bitmap: node child count {old_n} out of range"
+        );
+        let mut old_children = [0u32; 257];
+        for (i, slot) in old_children[..old_n].iter_mut().enumerate() {
+            // SAFETY: cnt_type=8 children at slots 10+, checked index on self.mempool.
+            *slot = unsafe { self.mempool[curr as usize + 10 + i].child };
         }
         let zpath_padded = (zpath_len + 3) & !3;
         let trailing_len = zpath_padded + if is_final { self.val_slot_bytes() } else { 0 };
-        let mut trailing = std::mem::MaybeUninit::<[u8; 512]>::uninit();
+        let mut trailing = [0u8; 512];
         if trailing_len > 0 {
-            debug_assert!(trailing_len <= 512);
+            assert!(
+                trailing_len <= trailing.len(),
+                "add_state_move_bitmap: trailing_len {trailing_len} exceeds 512"
+            );
             let off = (10 + old_n) * ALIGN_SIZE;
-            // SAFETY: trailing data allocated at (10+n_children)*4 byte offset, trailing_len <= 512.
+            assert!(
+                (curr as usize) * ALIGN_SIZE + off + trailing_len
+                    <= self.mempool.len() * ALIGN_SIZE,
+                "add_state_move_bitmap: trailing read out of mempool bounds"
+            );
+            // SAFETY: bounds checked above against both `self.mempool` and `trailing`.
             unsafe {
                 let src = (self.mempool.as_ptr().add(curr as usize) as *const u8).add(off);
-                std::ptr::copy_nonoverlapping(src, trailing.as_mut_ptr() as *mut u8, trailing_len);
+                std::ptr::copy_nonoverlapping(src, trailing.as_mut_ptr(), trailing_len);
             }
         }
 
@@ -1260,6 +1367,10 @@ impl CsppTrie {
             let mask = (1u64 << (ch % 64)) - 1;
             rank_prefix[q] as usize + (w & mask).count_ones() as usize
         };
+        assert!(
+            ch_rank <= old_n,
+            "add_state_move_bitmap: rank {ch_rank} exceeds old_n {old_n}"
+        );
         bitmap[(ch / 8) as usize] |= 1 << (ch % 8);
         // Recompute rank prefix
         let mut cumulative = 0u32;
@@ -1269,25 +1380,16 @@ impl CsppTrie {
             let w = unsafe { std::ptr::read_unaligned(bitmap.as_ptr().add(q * 8) as *const u64) };
             cumulative += w.count_ones();
         }
-        // Insert child at ch_rank
-        // SAFETY: ch_rank <= old_n <= 255, so shifting old_n - ch_rank elements right by 1
-        // stays within the 257-element `old_children` buffer and initializes 0..old_n + 1.
-        unsafe {
-            if ch_rank < old_n {
-                std::ptr::copy(
-                    old_children_ptr.add(ch_rank),
-                    old_children_ptr.add(ch_rank + 1),
-                    old_n - ch_rank,
-                );
-            }
-            *old_children_ptr.add(ch_rank) = suffix_node;
-        }
+        // Insert child at ch_rank using checked slice copy
+        old_children.copy_within(ch_rank..old_n, ch_rank + 1);
+        old_children[ch_rank] = suffix_node;
         let new_n = old_n + 1;
 
         // Phase 3: Build new node
         let node_size = (10 + new_n) * ALIGN_SIZE + trailing_len;
         let node = self.alloc_node(node_size);
-        // SAFETY: node from alloc_node is uninitialized, writing valid cnt_type=8 bitmap layout with new_n children
+        // SAFETY: node from alloc_node has capacity for `node_size` bytes; `new_n <= 256 < old_children.len()`
+        // and `trailing_len <= trailing.len()` were asserted above.
         unsafe {
             let p = self.mempool.as_mut_ptr().add(node as usize);
             (*p).meta = MetaInfo {
@@ -1300,12 +1402,12 @@ impl CsppTrie {
             std::ptr::copy_nonoverlapping(rank_prefix.as_ptr(), rank_dst, 4);
             let bmp_dst = p.add(2) as *mut u8;
             std::ptr::copy_nonoverlapping(bitmap.as_ptr(), bmp_dst, 32);
-            for i in 0..new_n {
-                (*p.add(10 + i)).child = *old_children_ptr.add(i);
+            for (i, &child) in old_children[..new_n].iter().enumerate() {
+                (*p.add(10 + i)).child = child;
             }
             if trailing_len > 0 {
                 let dst = (p as *mut u8).add((10 + new_n) * ALIGN_SIZE);
-                std::ptr::copy_nonoverlapping(trailing.as_ptr() as *const u8, dst, trailing_len);
+                std::ptr::copy_nonoverlapping(trailing.as_ptr(), dst, trailing_len);
             }
         }
         node
@@ -1333,6 +1435,11 @@ impl CsppTrie {
             unsafe { self.mempool[curr as usize].big }.n_children as usize
         };
 
+        assert!(
+            old_n <= 16,
+            "add_state_move: node child count {old_n} exceeds 16"
+        );
+
         // Extract labels
         let mut labels = [0u8; 17];
         match cnt_type {
@@ -1351,7 +1458,11 @@ impl CsppTrie {
                 labels[2..old_n].copy_from_slice(&pad[..old_n - 2]);
             }
             7 => {
-                // SAFETY: cnt_type 7 labels at slots 1-4 (16 bytes), old_n <= 16.
+                assert!(
+                    curr as usize + 5 <= self.mempool.len(),
+                    "add_state_move: cnt_type 7 label slots out of mempool bounds"
+                );
+                // SAFETY: `old_n <= 16 < labels.len()` and `curr + 5 <= self.mempool.len()` asserted above.
                 unsafe {
                     let src = self.mempool.as_ptr().add(curr as usize + 1) as *const u8;
                     std::ptr::copy_nonoverlapping(src, labels.as_mut_ptr(), old_n);
@@ -1362,13 +1473,9 @@ impl CsppTrie {
 
         // Extract children
         let mut children = [0u32; 17];
-        for i in 0..old_n {
-            // SAFETY: children at old_skip+i, i < old_n <= 16.
-            children[i] = unsafe {
-                self.mempool
-                    .get_unchecked(curr as usize + old_skip + i)
-                    .child
-            };
+        for (i, slot) in children[..old_n].iter_mut().enumerate() {
+            // SAFETY: children at old_skip+i, checked index on self.mempool.
+            *slot = unsafe { self.mempool[curr as usize + old_skip + i].child };
         }
 
         // Extract trailing data (zpath + optional value-offset slot)
@@ -1376,9 +1483,17 @@ impl CsppTrie {
         let trailing_len = zpath_padded + if is_final { self.val_slot_bytes() } else { 0 };
         let mut trailing = std::mem::MaybeUninit::<[u8; 512]>::uninit();
         if trailing_len > 0 {
-            debug_assert!(trailing_len <= 512);
+            assert!(
+                trailing_len <= 512,
+                "add_state_move: trailing_len {trailing_len} exceeds 512"
+            );
             let trailing_start = (old_skip + old_n) * ALIGN_SIZE;
-            // SAFETY: trailing data allocated at (old_skip+old_n)*4 byte offset, trailing_len <= 512.
+            assert!(
+                (curr as usize) * ALIGN_SIZE + trailing_start + trailing_len
+                    <= self.mempool.len() * ALIGN_SIZE,
+                "add_state_move: trailing read out of mempool bounds"
+            );
+            // SAFETY: bounds checked above against both `self.mempool` and the 512-byte `trailing` buffer.
             unsafe {
                 let src =
                     (self.mempool.as_ptr().add(curr as usize) as *const u8).add(trailing_start);
@@ -2982,10 +3097,18 @@ mod tests {
 
     #[test]
     fn test_t38_bytes_eq_short_exhaustive() {
-        for len in 0..=64usize {
+        // Sweep every length up to MAX_ZPATH + 2 (0..=256), including mismatched lengths
+        // and single-bit flips at every position (exercises scalar, SSE2, and AVX2 paths).
+        let max_len = if cfg!(miri) { 130usize } else { 256usize };
+        for len in 0..=max_len {
             let a: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
             let mut b = a.clone();
             assert!(bytes_eq_short(&a, &b), "len={len} equal failed");
+            // Mismatched lengths must safely return false (rule 8.5).
+            b.push(0);
+            assert!(!bytes_eq_short(&a, &b), "len={len} longer b matched");
+            assert!(!bytes_eq_short(&b, &a), "len={len} longer a matched");
+            b.pop();
             for pos in 0..len {
                 b[pos] ^= 0x01;
                 assert!(

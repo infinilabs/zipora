@@ -207,9 +207,17 @@ miri_full:
 # deref); the crate is fine under the newer Tree Borrows aliasing model.
 # ignore-leaks: crossbeam-epoch's static global collector queue is never
 # torn down at process exit (known upstream; their Miri CI does the same).
-# ConcurrentCsppTrie uses baseline SSE2 label_search16 in fsa/fast_search.rs,
-# which Miri executes directly in both the default and MIRI_SCALAR=1 builds.
+# CSPP trie & fast_search Miri suite (fsa::fast_search, fsa::cspp_trie, and
+# fsa::cspp_trie_concurrent).
+# `fsa::fast_search` runs baseline SSE2 `label_search16` in both builds (and
+# `sse4_2_search_byte` in the default haswell build); `fsa::cspp_trie::tests`
+# exercises AVX2 `bytes_eq_short` in the default build and SSE2 `bytes_eq_short`
+# under MIRI_SCALAR=1 (skipping the 10k-key `test_cspp_trie_large_dataset`);
+# `ConcurrentCsppTrie` runs baseline SSE2 `label_search16` in both builds.
 miri_cspp:
+	MIRIFLAGS="-Zmiri-tree-borrows" \
+	$(CARGO_MIRI) test --lib fsa::fast_search -- --test-threads=1
+	$(CARGO_MIRI) test --lib fsa::cspp_trie::tests -- --test-threads=1 --skip test_cspp_trie_large_dataset
 	MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-ignore-leaks" \
 	$(CARGO_MIRI) test --lib fsa::cspp_trie_concurrent -- --test-threads=1
 
