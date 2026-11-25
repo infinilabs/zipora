@@ -498,6 +498,80 @@ impl MemoryMappedInput {
         Ok(data)
     }
 
+    /// Reads `buf.len()` bytes directly into `buf` without allocating a `Vec`,
+    /// keeping `self.position` (and `BufReader`'s seek position on partial read
+    /// errors, C9 I4) unchanged if an error occurs.
+    #[inline]
+    fn read_exact_into(&mut self, buf: &mut [u8]) -> Result<()> {
+        let len = buf.len();
+        let file_len = self.len();
+        let end_pos = self
+            .position
+            .checked_add(len)
+            .ok_or_else(|| ZiporaError::out_of_bounds(usize::MAX, file_len))?;
+        if end_pos > file_len {
+            return Err(ZiporaError::out_of_bounds(end_pos, file_len));
+        }
+
+        match self.strategy {
+            InputStrategy::StandardMmap => {
+                let mmap = self
+                    .mmap
+                    .as_ref()
+                    .ok_or_else(|| ZiporaError::invalid_data("Memory map not initialized"))?;
+                if end_pos > mmap.len() {
+                    return Err(ZiporaError::out_of_bounds(end_pos, mmap.len()));
+                }
+                buf.copy_from_slice(&mmap[self.position..end_pos]);
+            }
+
+            InputStrategy::BufferedIO => {
+                let reader = self
+                    .buffered_reader
+                    .as_mut()
+                    .ok_or_else(|| ZiporaError::invalid_data("Buffered reader not initialized"))?;
+                if let Err(e) = reader.read_exact(buf) {
+                    // Restore the reader position to `self.position` so a
+                    // partial read before EOF/error does not desynchronize
+                    // `BufReader` from `self.position` (C9 I4).
+                    let _ = reader.seek(SeekFrom::Start(self.position as u64));
+                    return Err(ZiporaError::Io(e));
+                }
+            }
+
+            #[cfg(target_os = "linux")]
+            InputStrategy::HugepageMmap => {
+                let hugepage = self
+                    .hugepage
+                    .as_ref()
+                    .ok_or_else(|| ZiporaError::invalid_data("Hugepage not initialized"))?;
+                let slice = hugepage.as_slice();
+                if end_pos > slice.len() {
+                    return Err(ZiporaError::out_of_bounds(end_pos, slice.len()));
+                }
+                buf.copy_from_slice(&slice[self.position..end_pos]);
+            }
+
+            #[cfg(not(target_os = "linux"))]
+            InputStrategy::HugepageMmap => {
+                return Err(ZiporaError::not_supported(
+                    "Hugepages not available on this platform",
+                ));
+            }
+        }
+
+        self.position = end_pos;
+        Ok(())
+    }
+
+    /// Reads `N` bytes into a stack array without heap allocation.
+    #[inline]
+    fn read_fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let mut buf = [0u8; N];
+        self.read_exact_into(&mut buf)?;
+        Ok(buf)
+    }
+
     /// Reads a slice of bytes without copying (zero-copy, memory-mapped only)
     pub fn read_slice_zero_copy(&mut self, len: usize) -> Result<&[u8]> {
         let file_len = self.len();
@@ -652,28 +726,27 @@ impl MemoryMappedInput {
 
 #[cfg(feature = "mmap")]
 impl DataInput for MemoryMappedInput {
+    #[inline]
     fn read_u8(&mut self) -> Result<u8> {
-        let data = self.read_slice(1)?;
-        Ok(data[0])
+        Ok(self.read_fixed::<1>()?[0])
     }
 
+    #[inline]
     fn read_u16(&mut self) -> Result<u16> {
-        let data = self.read_slice(2)?;
-        Ok(u16::from_le_bytes([data[0], data[1]]))
+        Ok(u16::from_le_bytes(self.read_fixed::<2>()?))
     }
 
+    #[inline]
     fn read_u32(&mut self) -> Result<u32> {
-        let data = self.read_slice(4)?;
-        Ok(u32::from_le_bytes([data[0], data[1], data[2], data[3]]))
+        Ok(u32::from_le_bytes(self.read_fixed::<4>()?))
     }
 
+    #[inline]
     fn read_u64(&mut self) -> Result<u64> {
-        let data = self.read_slice(8)?;
-        Ok(u64::from_le_bytes([
-            data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
-        ]))
+        Ok(u64::from_le_bytes(self.read_fixed::<8>()?))
     }
 
+    #[inline]
     fn read_var_int(&mut self) -> Result<u64> {
         let mut result = 0u64;
         let mut shift = 0;
@@ -698,10 +771,55 @@ impl DataInput for MemoryMappedInput {
         Err(ZiporaError::invalid_data("Variable integer too long"))
     }
 
+    #[inline]
     fn read_bytes(&mut self, buf: &mut [u8]) -> Result<()> {
-        let data = self.read_slice(buf.len())?;
-        buf.copy_from_slice(&data);
-        Ok(())
+        self.read_exact_into(buf)
+    }
+
+    #[inline]
+    fn borrow_bytes(&mut self, len: usize) -> Result<Option<&[u8]>> {
+        let remaining = self.remaining();
+        if len > remaining {
+            return Err(crate::io::data_input::short_input(len, remaining as u64));
+        }
+        let start = self.position;
+        let end = start + len;
+        match self.strategy {
+            InputStrategy::StandardMmap => {
+                let mmap = self
+                    .mmap
+                    .as_ref()
+                    .ok_or_else(|| ZiporaError::invalid_data("Memory map not initialized"))?;
+                if end > mmap.len() {
+                    return Err(ZiporaError::out_of_bounds(end, mmap.len()));
+                }
+                self.position = end;
+                Ok(Some(&mmap[start..end]))
+            }
+            #[cfg(target_os = "linux")]
+            InputStrategy::HugepageMmap => {
+                let hugepage = self
+                    .hugepage
+                    .as_ref()
+                    .ok_or_else(|| ZiporaError::invalid_data("Hugepage not initialized"))?;
+                let slice = hugepage.as_slice();
+                if end > slice.len() {
+                    return Err(ZiporaError::out_of_bounds(end, slice.len()));
+                }
+                self.position = end;
+                Ok(Some(&slice[start..end]))
+            }
+            #[cfg(not(target_os = "linux"))]
+            InputStrategy::HugepageMmap => Err(ZiporaError::not_supported(
+                "Hugepages not available on this platform",
+            )),
+            InputStrategy::BufferedIO => Ok(None),
+        }
+    }
+
+    #[inline]
+    fn remaining_bytes(&self) -> Option<u64> {
+        Some(self.remaining() as u64)
     }
 
     fn read_length_prefixed_string(&mut self) -> Result<String> {
@@ -719,6 +837,16 @@ impl DataInput for MemoryMappedInput {
             .checked_add(n)
             .ok_or_else(|| ZiporaError::out_of_bounds(usize::MAX, self.len()))?;
         self.seek(new_pos)
+    }
+
+    #[inline]
+    fn position(&self) -> Option<u64> {
+        Some(self.position as u64)
+    }
+
+    #[inline]
+    fn has_remaining(&self) -> Option<bool> {
+        Some(self.position < self.len())
     }
 }
 
@@ -1841,5 +1969,86 @@ mod tests {
             let zc = input.read_slice_zero_copy(expected.len()).unwrap();
             assert_eq!(zc, expected.as_slice());
         }
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn test_v2_mmap_read_uint_matches_reference_parse() {
+        // 1,000 B takes the BufferedIO strategy (<= 4 KiB); 64 KiB takes StandardMmap (< 1 MiB).
+        for (len, strategy) in [
+            (1_000usize, InputStrategy::BufferedIO),
+            (64 * 1024, InputStrategy::StandardMmap),
+        ] {
+            if cfg!(miri) && strategy == InputStrategy::StandardMmap {
+                continue;
+            }
+            let bytes: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(131) ^ (i >> 7)) as u8)
+                .collect();
+            let mut temp_file = NamedTempFile::new().unwrap();
+            temp_file.write_all(&bytes).unwrap();
+            temp_file.flush().unwrap();
+            let mut input = MemoryMappedInput::new(File::open(temp_file.path()).unwrap()).unwrap();
+            assert_eq!(input.strategy(), strategy);
+            let mut pos = 0usize;
+            while pos + 15 <= len {
+                let b = &bytes[pos..pos + 15];
+                assert_eq!(input.read_u8().unwrap(), b[0]);
+                assert_eq!(input.read_u16().unwrap(), u16::from_le_bytes([b[1], b[2]]));
+                assert_eq!(
+                    input.read_u32().unwrap(),
+                    u32::from_le_bytes(b[3..7].try_into().unwrap())
+                );
+                assert_eq!(
+                    input.read_u64().unwrap(),
+                    u64::from_le_bytes(b[7..15].try_into().unwrap())
+                );
+                pos += 15;
+            }
+            assert_eq!(input.position(), pos);
+            // A read past the end fails and leaves the cursor where it was.
+            input.seek(len - 3).unwrap();
+            assert!(input.read_u64().is_err());
+            assert_eq!(input.position(), len - 3);
+            assert_eq!(
+                input.read_u16().unwrap(),
+                u16::from_le_bytes([bytes[len - 3], bytes[len - 2]])
+            );
+        }
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn test_t39_buffered_io_read_u64_and_read_bytes_restore_position_on_truncation() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        let data: Vec<u8> = (0..64u8).collect();
+        temp_file.write_all(&data).unwrap();
+        temp_file.flush().unwrap();
+
+        let mut input = MemoryMappedInput::new(File::open(temp_file.path()).unwrap()).unwrap();
+        assert_eq!(input.strategy(), InputStrategy::BufferedIO);
+        assert_eq!(input.remaining_bytes(), Some(64));
+
+        // Truncate underlying file to 5 bytes so 8-byte read_u64 and 10-byte read_bytes hit EOF.
+        temp_file.as_file().set_len(5).unwrap();
+
+        let err = input.read_u64().unwrap_err();
+        assert!(matches!(
+            err,
+            ZiporaError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+        assert_eq!(input.position(), 0);
+
+        let mut buf = [0u8; 10];
+        let err = input.read_bytes(&mut buf).unwrap_err();
+        assert!(matches!(
+            err,
+            ZiporaError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+        assert_eq!(input.position(), 0);
+
+        assert_eq!(input.read_u32().unwrap(), u32::from_le_bytes([0, 1, 2, 3]));
+        assert_eq!(input.read_u8().unwrap(), 4);
+        assert_eq!(input.position(), 5);
     }
 }

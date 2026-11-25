@@ -28,7 +28,9 @@ pub(crate) const MAX_READ_AHEAD_ALLOC: usize = 64 * 1024;
 pub(crate) const MAX_KNOWN_INPUT_PREALLOC: usize = 64 * 1024 * 1024;
 
 /// Error for a read of `len` bytes from a source with only `remaining` left.
-fn short_input(len: usize, remaining: u64) -> ZiporaError {
+#[cold]
+#[inline(never)]
+pub(crate) fn short_input(len: usize, remaining: u64) -> ZiporaError {
     ZiporaError::io_error(format!(
         "Unexpected end of data: {} bytes requested, {} remaining",
         len, remaining
@@ -89,6 +91,17 @@ pub trait DataInput {
     /// Read exact number of bytes into the provided buffer
     fn read_bytes(&mut self, buf: &mut [u8]) -> Result<()>;
 
+    /// Borrow the next `len` bytes directly from the underlying buffer without
+    /// copying, advancing the cursor by `len` if supported.
+    ///
+    /// Returns `Ok(None)` (the default) when the input cannot lend a contiguous
+    /// byte slice (for example a streaming reader). Returns `Err` without
+    /// advancing the cursor if fewer than `len` bytes remain.
+    #[inline]
+    fn borrow_bytes(&mut self, _len: usize) -> Result<Option<&[u8]>> {
+        Ok(None)
+    }
+
     /// Upper bound on the number of bytes that can still be read, if the
     /// source knows one.
     ///
@@ -112,9 +125,15 @@ pub trait DataInput {
     /// When `remaining_bytes` is `Some` and `len <= MAX_KNOWN_INPUT_PREALLOC`,
     /// the verified length is read in one allocation; otherwise the buffer
     /// grows as the bytes arrive in steps of at most `max(64 KiB, bytes already read)`.
+    #[inline]
     fn read_vec(&mut self, len: usize) -> Result<Vec<u8>> {
         let remaining = self.remaining_bytes();
         check_len_available(len, remaining)?;
+        if len <= MAX_READ_AHEAD_ALLOC {
+            let mut buf = vec![0u8; len];
+            self.read_bytes(&mut buf)?;
+            return Ok(buf);
+        }
         if remaining.is_some() && len <= MAX_KNOWN_INPUT_PREALLOC {
             let mut buf = Vec::new();
             buf.try_reserve_exact(len)
@@ -275,10 +294,23 @@ impl<'a> DataInput for SliceDataInput<'a> {
     }
 
     #[inline]
+    fn borrow_bytes(&mut self, len: usize) -> Result<Option<&[u8]>> {
+        let remaining = self.remaining();
+        if len > remaining {
+            return Err(short_input(len, remaining as u64));
+        }
+        let start = self.position;
+        let end = start + len;
+        self.position = end;
+        Ok(Some(&self.data[start..end]))
+    }
+
+    #[inline]
     fn remaining_bytes(&self) -> Option<u64> {
         Some(self.remaining() as u64)
     }
 
+    #[inline]
     fn read_vec(&mut self, len: usize) -> Result<Vec<u8>> {
         let remaining = self.remaining();
         if len > remaining {
@@ -533,10 +565,23 @@ impl DataInput for MmapDataInput {
         Ok(())
     }
 
+    #[inline]
+    fn borrow_bytes(&mut self, len: usize) -> Result<Option<&[u8]>> {
+        let remaining = self.remaining();
+        if len > remaining {
+            return Err(short_input(len, remaining as u64));
+        }
+        let start = self.position;
+        let end = start + len;
+        self.position = end;
+        Ok(Some(&self.mmap[start..end]))
+    }
+
     fn remaining_bytes(&self) -> Option<u64> {
         Some(self.remaining() as u64)
     }
 
+    #[inline]
     fn read_vec(&mut self, len: usize) -> Result<Vec<u8>> {
         let remaining = self.remaining();
         if len > remaining {

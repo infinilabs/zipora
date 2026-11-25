@@ -5,7 +5,9 @@
 //! Supports null handling, reference counting, and circular reference detection.
 
 use crate::error::{Result, ZiporaError};
-use crate::io::data_input::prealloc_capacity;
+use crate::io::data_input::{
+    MAX_KNOWN_INPUT_PREALLOC, MAX_READ_AHEAD_ALLOC, prealloc_capacity, short_input,
+};
 use crate::io::{DataInput, DataOutput};
 use std::collections::HashMap;
 // Hash import removed as it's not used in this module
@@ -812,6 +814,35 @@ pub trait SerializableType: 'static {
     {
         Ok(false)
     }
+
+    /// Optional contiguous-vector fast path for `Vec<Self>::deserialize`.
+    ///
+    /// Mirrors [`SerializableType::serialize_slice`].
+    ///
+    /// # Contract
+    ///
+    /// - Returning `Ok(false)` (the default) must not consume any bytes from
+    ///   `input` or modify `out`; `Vec<Self>::deserialize` will then deserialize
+    ///   each element individually via [`SerializableType::deserialize`].
+    /// - Returning `Ok(true)` indicates that all `len` elements have been
+    ///   deserialized from `input` into `out` (which now has exact length `len`),
+    ///   for example via a bulk copy / [`DataInput::read_bytes`] call for
+    ///   little-endian `Pod` primitives `u8..u64` / `i8..i64` in accordance with
+    ///   [`DataInput`]'s little-endian wire contract.
+    /// - `len` is untrusted (it was read from `input`); implementations must
+    ///   cap upfront reservations against `input.remaining_bytes()` and/or
+    ///   bounded read-ahead steps so a corrupt length prefix cannot trigger OOM.
+    #[inline(always)]
+    fn deserialize_vec<I: DataInput>(
+        _input: &mut I,
+        _len: usize,
+        _out: &mut Vec<Self>,
+    ) -> Result<bool>
+    where
+        Self: Sized,
+    {
+        Ok(false)
+    }
 }
 
 // Implementation for Box<T>
@@ -1231,6 +1262,129 @@ impl SmartPtrSerializer {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn deserialize_pod_vec_chunked<T: bytemuck::Pod, I: DataInput>(
+    input: &mut I,
+    len: usize,
+    first_cap: usize,
+) -> Result<Vec<T>> {
+    let elem_size = std::mem::size_of::<T>().max(1);
+    let min_step = (MAX_READ_AHEAD_ALLOC / elem_size).max(1);
+    let mut vec: Vec<T> = Vec::new();
+    while vec.len() < len {
+        let filled = vec.len();
+        let step = if filled == 0 {
+            first_cap.max(min_step)
+        } else {
+            filled.max(min_step)
+        }
+        .min(len - filled);
+        vec.try_reserve_exact(step).map_err(|_| {
+            ZiporaError::out_of_memory((filled.saturating_add(step)).saturating_mul(elem_size))
+        })?;
+        vec.resize(filled + step, T::zeroed());
+        input.read_bytes(bytemuck::cast_slice_mut(&mut vec[filled..]))?;
+    }
+    Ok(vec)
+}
+
+#[cold]
+#[inline(never)]
+fn bad_borrow_len_err() -> ZiporaError {
+    ZiporaError::invalid_data("DataInput::borrow_bytes returned unexpected slice length")
+}
+
+#[cold]
+#[inline(never)]
+fn try_alloc_large_pod_vec<T: bytemuck::Pod>(src: &[u8], len: usize) -> Result<Vec<T>> {
+    let total_bytes = len
+        .checked_mul(std::mem::size_of::<T>())
+        .ok_or_else(|| ZiporaError::out_of_memory(usize::MAX))?;
+    if src.len() != total_bytes {
+        return Err(bad_borrow_len_err());
+    }
+    let mut vec: Vec<T> = Vec::new();
+    vec.try_reserve_exact(len)
+        .map_err(|_| ZiporaError::out_of_memory(total_bytes))?;
+    // SAFETY: `T: bytemuck::Pod` is valid for all bit patterns with no Drop
+    // glue or padding invariants; `try_reserve_exact(len)` guarantees
+    // `vec.as_mut_ptr()` is aligned and valid for `total_bytes = len * size_of::<T>()`
+    // writable bytes; `src.len() == total_bytes` was verified above; `src` and
+    // the freshly allocated `vec` buffer cannot overlap. After
+    // `copy_nonoverlapping`, all `len` elements are initialized.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src.as_ptr(), vec.as_mut_ptr() as *mut u8, total_bytes);
+        vec.set_len(len);
+    }
+    Ok(vec)
+}
+
+#[inline(never)]
+fn deserialize_pod_vec_stream<T: bytemuck::Pod, I: DataInput>(
+    input: &mut I,
+    len: usize,
+) -> Result<Vec<T>> {
+    let elem_size = std::mem::size_of::<T>();
+    let remaining = input.remaining_bytes();
+    if let Some(rem) = remaining {
+        let required = (len as u64).checked_mul(elem_size as u64);
+        if required.is_none_or(|req| req > rem) {
+            return Err(short_input(len.saturating_mul(elem_size), rem));
+        }
+    }
+    let cap = prealloc_capacity(len, elem_size, remaining);
+    if cap == len {
+        let total_bytes = len.saturating_mul(elem_size);
+        let mut vec: Vec<T> = if total_bytes <= MAX_READ_AHEAD_ALLOC {
+            vec![T::zeroed(); len]
+        } else {
+            let mut v: Vec<T> = Vec::new();
+            v.try_reserve_exact(len)
+                .map_err(|_| ZiporaError::out_of_memory(total_bytes))?;
+            v.resize(len, T::zeroed());
+            v
+        };
+        input.read_bytes(bytemuck::cast_slice_mut(&mut vec))?;
+        return Ok(vec);
+    }
+    deserialize_pod_vec_chunked(input, len, cap)
+}
+
+#[inline(always)]
+fn deserialize_pod_vec<T: bytemuck::Pod, I: DataInput>(
+    input: &mut I,
+    len: usize,
+) -> Result<Vec<T>> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let elem_size = std::mem::size_of::<T>();
+    if let Some(total_bytes) = len.checked_mul(elem_size)
+        && let Some(src) = input.borrow_bytes(total_bytes)?
+    {
+        if src.len() != total_bytes {
+            return Err(bad_borrow_len_err());
+        }
+        if total_bytes > MAX_KNOWN_INPUT_PREALLOC {
+            return try_alloc_large_pod_vec(src, len);
+        }
+        let mut vec: Vec<T> = Vec::with_capacity(len);
+        // SAFETY: `T: bytemuck::Pod` is valid for all bit patterns with no Drop
+        // glue or padding invariants; `Vec::with_capacity(len)` guarantees
+        // `vec.as_mut_ptr()` is aligned and valid for `total_bytes = len * size_of::<T>()`
+        // writable bytes; `src` is a live `&[u8]` of exact length `total_bytes`
+        // checked above; the freshly allocated `vec` buffer cannot overlap `src`.
+        // After `copy_nonoverlapping`, all `len` elements are initialized.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), vec.as_mut_ptr() as *mut u8, total_bytes);
+            vec.set_len(len);
+        }
+        return Ok(vec);
+    }
+    deserialize_pod_vec_stream(input, len)
+}
+
 // Implementations for basic types to make them SerializableType
 impl SerializableType for i32 {
     #[inline]
@@ -1247,6 +1401,17 @@ impl SerializableType for i32 {
     #[inline(always)]
     fn serialize_slice<O: DataOutput>(slice: &[Self], output: &mut O) -> Result<bool> {
         output.write_bytes(bytemuck::cast_slice(slice))?;
+        Ok(true)
+    }
+
+    #[cfg(target_endian = "little")]
+    #[inline(always)]
+    fn deserialize_vec<I: DataInput>(
+        input: &mut I,
+        len: usize,
+        out: &mut Vec<Self>,
+    ) -> Result<bool> {
+        *out = deserialize_pod_vec(input, len)?;
         Ok(true)
     }
 }
@@ -1266,6 +1431,17 @@ impl SerializableType for u32 {
     #[inline(always)]
     fn serialize_slice<O: DataOutput>(slice: &[Self], output: &mut O) -> Result<bool> {
         output.write_bytes(bytemuck::cast_slice(slice))?;
+        Ok(true)
+    }
+
+    #[cfg(target_endian = "little")]
+    #[inline(always)]
+    fn deserialize_vec<I: DataInput>(
+        input: &mut I,
+        len: usize,
+        out: &mut Vec<Self>,
+    ) -> Result<bool> {
+        *out = deserialize_pod_vec(input, len)?;
         Ok(true)
     }
 }
@@ -1318,6 +1494,10 @@ impl<T: SerializableType> SerializableType for Vec<T> {
             return Ok(Vec::new());
         }
         let _guard = enter_de_depth()?;
+        let mut bulk = Vec::new();
+        if T::deserialize_vec(input, len, &mut bulk)? {
+            return Ok(bulk);
+        }
         // `len` is untrusted: reserve within the read-ahead budget and let
         // the vector grow as elements arrive.
         let cap = prealloc_capacity(len, std::mem::size_of::<T>(), input.remaining_bytes());
@@ -1423,6 +1603,16 @@ impl SerializableType for u8 {
         output.write_bytes(slice)?;
         Ok(true)
     }
+
+    #[inline(always)]
+    fn deserialize_vec<I: DataInput>(
+        input: &mut I,
+        len: usize,
+        out: &mut Vec<Self>,
+    ) -> Result<bool> {
+        *out = input.read_vec(len)?;
+        Ok(true)
+    }
 }
 
 impl SerializableType for u16 {
@@ -1440,6 +1630,17 @@ impl SerializableType for u16 {
     #[inline(always)]
     fn serialize_slice<O: DataOutput>(slice: &[Self], output: &mut O) -> Result<bool> {
         output.write_bytes(bytemuck::cast_slice(slice))?;
+        Ok(true)
+    }
+
+    #[cfg(target_endian = "little")]
+    #[inline(always)]
+    fn deserialize_vec<I: DataInput>(
+        input: &mut I,
+        len: usize,
+        out: &mut Vec<Self>,
+    ) -> Result<bool> {
+        *out = deserialize_pod_vec(input, len)?;
         Ok(true)
     }
 }
@@ -1461,6 +1662,17 @@ impl SerializableType for u64 {
         output.write_bytes(bytemuck::cast_slice(slice))?;
         Ok(true)
     }
+
+    #[cfg(target_endian = "little")]
+    #[inline(always)]
+    fn deserialize_vec<I: DataInput>(
+        input: &mut I,
+        len: usize,
+        out: &mut Vec<Self>,
+    ) -> Result<bool> {
+        *out = deserialize_pod_vec(input, len)?;
+        Ok(true)
+    }
 }
 
 impl SerializableType for i8 {
@@ -1477,6 +1689,16 @@ impl SerializableType for i8 {
     #[inline(always)]
     fn serialize_slice<O: DataOutput>(slice: &[Self], output: &mut O) -> Result<bool> {
         output.write_bytes(bytemuck::cast_slice(slice))?;
+        Ok(true)
+    }
+
+    #[inline(always)]
+    fn deserialize_vec<I: DataInput>(
+        input: &mut I,
+        len: usize,
+        out: &mut Vec<Self>,
+    ) -> Result<bool> {
+        *out = deserialize_pod_vec(input, len)?;
         Ok(true)
     }
 }
@@ -1498,6 +1720,17 @@ impl SerializableType for i16 {
         output.write_bytes(bytemuck::cast_slice(slice))?;
         Ok(true)
     }
+
+    #[cfg(target_endian = "little")]
+    #[inline(always)]
+    fn deserialize_vec<I: DataInput>(
+        input: &mut I,
+        len: usize,
+        out: &mut Vec<Self>,
+    ) -> Result<bool> {
+        *out = deserialize_pod_vec(input, len)?;
+        Ok(true)
+    }
 }
 
 impl SerializableType for i64 {
@@ -1515,6 +1748,17 @@ impl SerializableType for i64 {
     #[inline(always)]
     fn serialize_slice<O: DataOutput>(slice: &[Self], output: &mut O) -> Result<bool> {
         output.write_bytes(bytemuck::cast_slice(slice))?;
+        Ok(true)
+    }
+
+    #[cfg(target_endian = "little")]
+    #[inline(always)]
+    fn deserialize_vec<I: DataInput>(
+        input: &mut I,
+        len: usize,
+        out: &mut Vec<Self>,
+    ) -> Result<bool> {
+        *out = deserialize_pod_vec(input, len)?;
         Ok(true)
     }
 }
@@ -2395,5 +2639,141 @@ mod tests {
             1,
             "SerializationContext::clear() must drop retained_primary so Rc strong_count returns to 1"
         );
+    }
+
+    #[test]
+    fn test_v2_pod_vec_roundtrip() {
+        fn to_bytes<T: SerializableType>(v: &Vec<T>) -> Vec<u8> {
+            let mut out = crate::io::VecDataOutput::new();
+            SerializableType::serialize(v, &mut out).unwrap();
+            out.into_vec()
+        }
+        fn roundtrip<T: SerializableType + PartialEq + std::fmt::Debug>(v: Vec<T>) {
+            let bytes = to_bytes(&v);
+            // Wire format: u32 LE element count, then fixed-width LE elements.
+            assert_eq!(bytes.len(), 4 + v.len() * std::mem::size_of::<T>());
+            let mut input = crate::io::SliceDataInput::new(&bytes);
+            let back = <Vec<T> as SerializableType>::deserialize(&mut input).unwrap();
+            assert_eq!(back, v);
+        }
+        let n = if cfg!(miri) { 64u64 } else { 10_000 };
+        roundtrip::<u8>((0..n).map(|i| (i * 31) as u8).collect());
+        roundtrip::<i8>((0..n).map(|i| i.wrapping_mul(17) as i8).collect());
+        roundtrip::<u16>((0..n).map(|i| (i * 40_503) as u16).collect());
+        roundtrip::<i16>((0..n).map(|i| (i as i16).wrapping_mul(313)).collect());
+        roundtrip::<u32>((0..n).map(|i| (i * 2_654_435_761) as u32).collect());
+        roundtrip::<u64>(
+            (0..n)
+                .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                .collect(),
+        );
+        roundtrip::<i32>(
+            (0..n)
+                .map(|i| (i as i32 - 5_000).wrapping_mul(429_497))
+                .collect(),
+        );
+        roundtrip::<i64>(
+            (0..n)
+                .map(|i| (i as i64 - 5_000).wrapping_mul(-1_844_674_407_370_955))
+                .collect(),
+        );
+        roundtrip::<u64>(Vec::new());
+        assert_eq!(to_bytes(&vec![0x0102_0304u32]), [1, 0, 0, 0, 4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn test_t39_pod_vec_streaming_and_untrusted_len_bounds() {
+        use crate::io::ReaderDataInput;
+        use std::io::{Cursor, Read};
+
+        // 1. Streaming ReaderDataInput crossing MAX_READ_AHEAD_ALLOC (64 KiB = 8192 u64s)
+        let n = if cfg!(miri) { 9_000usize } else { 20_000usize };
+        let expected: Vec<u64> = (0..n as u64)
+            .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            .collect();
+        let mut out = VecDataOutput::with_capacity(4 + n * 8);
+        expected.serialize(&mut out).unwrap();
+        let bytes = out.into_vec();
+
+        let mut reader_in = ReaderDataInput::new(Cursor::new(bytes.as_slice()));
+        assert_eq!(reader_in.remaining_bytes(), None);
+        let decoded = Vec::<u64>::deserialize(&mut reader_in).unwrap();
+        assert_eq!(decoded, expected);
+
+        // 2. Truncated input fails cleanly without panicking on both SliceDataInput and ReaderDataInput
+        let truncated = &bytes[..bytes.len() - 1];
+        assert!(Vec::<u64>::deserialize(&mut SliceDataInput::new(truncated)).is_err());
+        assert!(
+            Vec::<u64>::deserialize(&mut ReaderDataInput::new(Cursor::new(truncated))).is_err()
+        );
+
+        // 3. Corrupt huge u32::MAX length prefix fails immediately on SliceDataInput
+        //    and caps upfront read-ahead to <= MAX_READ_AHEAD_ALLOC on streaming readers.
+        let mut bogus = u32::MAX.to_le_bytes().to_vec();
+        bogus.extend_from_slice(&[0x5Au8; 16]);
+        let mut slice_in = SliceDataInput::new(&bogus);
+        assert!(Vec::<u64>::deserialize(&mut slice_in).is_err());
+        // Position advanced only past the 4-byte length prefix; zero payload allocated.
+        assert_eq!(slice_in.pos(), 4);
+
+        struct CappedProbeReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            max_buf: usize,
+        }
+        impl Read for CappedProbeReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.max_buf = self.max_buf.max(buf.len());
+                let rem = self.data.len() - self.pos;
+                if rem == 0 {
+                    return Ok(0);
+                }
+                let take = buf.len().min(rem);
+                buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                Ok(take)
+            }
+        }
+        let mut stream_in = ReaderDataInput::new(CappedProbeReader {
+            data: &bogus,
+            pos: 0,
+            max_buf: 0,
+        });
+        assert!(Vec::<u64>::deserialize(&mut stream_in).is_err());
+        assert!(
+            stream_in.into_inner().max_buf <= MAX_READ_AHEAD_ALLOC,
+            "streaming Pod Vec deserialize must never allocate more than MAX_READ_AHEAD_ALLOC ahead of data"
+        );
+
+        // 4. Defensive Rule 8.5 check: a buggy custom DataInput returning a slice
+        //    shorter than requested from borrow_bytes must return Err, never UB.
+        struct BadBorrowInput;
+        impl DataInput for BadBorrowInput {
+            fn read_u8(&mut self) -> Result<u8> {
+                Err(ZiporaError::io_error("eof"))
+            }
+            fn read_u16(&mut self) -> Result<u16> {
+                Err(ZiporaError::io_error("eof"))
+            }
+            fn read_u32(&mut self) -> Result<u32> {
+                Ok(4) // 4 u64s = 32 bytes
+            }
+            fn read_u64(&mut self) -> Result<u64> {
+                Err(ZiporaError::io_error("eof"))
+            }
+            fn read_var_int(&mut self) -> Result<u64> {
+                Err(ZiporaError::io_error("eof"))
+            }
+            fn read_bytes(&mut self, _buf: &mut [u8]) -> Result<()> {
+                Err(ZiporaError::io_error("eof"))
+            }
+            fn borrow_bytes(&mut self, _len: usize) -> Result<Option<&[u8]>> {
+                Ok(Some(&[1u8, 2, 3])) // deliberately wrong length
+            }
+            fn skip(&mut self, _n: usize) -> Result<()> {
+                Err(ZiporaError::io_error("eof"))
+            }
+        }
+        assert!(Vec::<u64>::deserialize(&mut BadBorrowInput).is_err());
     }
 }
