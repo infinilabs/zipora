@@ -114,6 +114,7 @@ pub trait DataInput {
     /// grow their buffers in bounded steps as the bytes arrive.
     /// Implementations must never report fewer bytes than can actually be
     /// read.
+    #[inline]
     fn remaining_bytes(&self) -> Option<u64> {
         None
     }
@@ -127,8 +128,29 @@ pub trait DataInput {
     /// grows as the bytes arrive in steps of at most `max(64 KiB, bytes already read)`.
     #[inline]
     fn read_vec(&mut self, len: usize) -> Result<Vec<u8>> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(src) = self.borrow_bytes(len)? {
+            if src.len() != len {
+                return Err(ZiporaError::invalid_data(
+                    "DataInput::borrow_bytes returned unexpected slice length",
+                ));
+            }
+            return Ok(src.to_vec());
+        }
         let remaining = self.remaining_bytes();
         check_len_available(len, remaining)?;
+        if len <= 64 {
+            let mut tmp = [0u8; 64];
+            self.read_bytes(&mut tmp[..len])?;
+            return Ok(tmp[..len].to_vec());
+        }
+        if len <= 256 {
+            let mut tmp = [0u8; 256];
+            self.read_bytes(&mut tmp[..len])?;
+            return Ok(tmp[..len].to_vec());
+        }
         if len <= MAX_READ_AHEAD_ALLOC {
             let mut buf = vec![0u8; len];
             self.read_bytes(&mut buf)?;
@@ -155,6 +177,7 @@ pub trait DataInput {
     }
 
     /// Read a length-prefixed byte vector (length as varint)
+    #[inline]
     fn read_length_prefixed_bytes(&mut self) -> Result<Vec<u8>> {
         let len = self.read_var_int()?;
         let len = usize::try_from(len).map_err(|_| {
@@ -164,6 +187,7 @@ pub trait DataInput {
     }
 
     /// Read a string with the specified length (UTF-8 encoded)
+    #[inline]
     fn read_string(&mut self, len: usize) -> Result<String> {
         let bytes = self.read_vec(len)?;
         String::from_utf8(bytes)
@@ -171,6 +195,7 @@ pub trait DataInput {
     }
 
     /// Read a length-prefixed string (length as varint, UTF-8 encoded)
+    #[inline]
     fn read_length_prefixed_string(&mut self) -> Result<String> {
         let bytes = self.read_length_prefixed_bytes()?;
         String::from_utf8(bytes)
@@ -181,11 +206,13 @@ pub trait DataInput {
     fn skip(&mut self, n: usize) -> Result<()>;
 
     /// Get the current position (if supported)
+    #[inline]
     fn position(&self) -> Option<u64> {
         None
     }
 
     /// Check if there are more bytes to read (if supported)
+    #[inline]
     fn has_remaining(&self) -> Option<bool> {
         None
     }
@@ -366,51 +393,63 @@ impl<R: Read> ReaderDataInput<R> {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn reader_err(what: &str, e: std::io::Error) -> ZiporaError {
+    ZiporaError::io_error(format!("Failed to read {what}: {e}"))
+}
+
 impl<R: Read> DataInput for ReaderDataInput<R> {
+    #[inline]
     fn read_u8(&mut self) -> Result<u8> {
         let mut buf = [0u8; 1];
         self.reader
             .read_exact(&mut buf)
-            .map_err(|e| ZiporaError::io_error(format!("Failed to read u8: {}", e)))?;
+            .map_err(|e| reader_err("u8", e))?;
         self.position += 1;
         Ok(buf[0])
     }
 
+    #[inline]
     fn read_u16(&mut self) -> Result<u16> {
         let mut buf = [0u8; 2];
         self.reader
             .read_exact(&mut buf)
-            .map_err(|e| ZiporaError::io_error(format!("Failed to read u16: {}", e)))?;
+            .map_err(|e| reader_err("u16", e))?;
         self.position += 2;
         Ok(u16::from_le_bytes(buf))
     }
 
+    #[inline]
     fn read_u32(&mut self) -> Result<u32> {
         let mut buf = [0u8; 4];
         self.reader
             .read_exact(&mut buf)
-            .map_err(|e| ZiporaError::io_error(format!("Failed to read u32: {}", e)))?;
+            .map_err(|e| reader_err("u32", e))?;
         self.position += 4;
         Ok(u32::from_le_bytes(buf))
     }
 
+    #[inline]
     fn read_u64(&mut self) -> Result<u64> {
         let mut buf = [0u8; 8];
         self.reader
             .read_exact(&mut buf)
-            .map_err(|e| ZiporaError::io_error(format!("Failed to read u64: {}", e)))?;
+            .map_err(|e| reader_err("u64", e))?;
         self.position += 8;
         Ok(u64::from_le_bytes(buf))
     }
 
+    #[inline]
     fn read_var_int(&mut self) -> Result<u64> {
         VarInt::read_from(self)
     }
 
+    #[inline]
     fn read_bytes(&mut self, buf: &mut [u8]) -> Result<()> {
         self.reader
             .read_exact(buf)
-            .map_err(|e| ZiporaError::io_error(format!("Failed to read bytes: {}", e)))?;
+            .map_err(|e| reader_err("bytes", e))?;
         self.position += buf.len() as u64;
         Ok(())
     }
@@ -431,6 +470,7 @@ impl<R: Read> DataInput for ReaderDataInput<R> {
         Ok(())
     }
 
+    #[inline]
     fn position(&self) -> Option<u64> {
         Some(self.position)
     }

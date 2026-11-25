@@ -1297,6 +1297,72 @@ fn bad_borrow_len_err() -> ZiporaError {
 
 #[cold]
 #[inline(never)]
+fn pod_vec_len_overflow_err() -> ZiporaError {
+    ZiporaError::out_of_memory(usize::MAX)
+}
+
+#[inline(always)]
+unsafe fn copy_pod_bytes_inline(src: *const u8, dst: *mut u8, total_bytes: usize) {
+    // SAFETY: Caller guarantees `src` is valid for `total_bytes` readable bytes,
+    // `dst` is valid for `total_bytes` writable bytes, and the regions do not overlap.
+    unsafe {
+        if total_bytes > 32 {
+            std::ptr::copy_nonoverlapping(src, dst, total_bytes);
+        } else if total_bytes > 16 {
+            let lo = (src as *const [u8; 16]).read_unaligned();
+            let hi = (src.add(total_bytes - 16) as *const [u8; 16]).read_unaligned();
+            (dst as *mut [u8; 16]).write_unaligned(lo);
+            (dst.add(total_bytes - 16) as *mut [u8; 16]).write_unaligned(hi);
+        } else if total_bytes == 16 {
+            let v = (src as *const [u8; 16]).read_unaligned();
+            (dst as *mut [u8; 16]).write_unaligned(v);
+        } else if total_bytes > 8 {
+            let lo = (src as *const u64).read_unaligned();
+            let hi = (src.add(total_bytes - 8) as *const u64).read_unaligned();
+            (dst as *mut u64).write_unaligned(lo);
+            (dst.add(total_bytes - 8) as *mut u64).write_unaligned(hi);
+        } else if total_bytes == 8 {
+            let v = (src as *const u64).read_unaligned();
+            (dst as *mut u64).write_unaligned(v);
+        } else if total_bytes > 4 {
+            let lo = (src as *const u32).read_unaligned();
+            let hi = (src.add(total_bytes - 4) as *const u32).read_unaligned();
+            (dst as *mut u32).write_unaligned(lo);
+            (dst.add(total_bytes - 4) as *mut u32).write_unaligned(hi);
+        } else if total_bytes == 4 {
+            let v = (src as *const u32).read_unaligned();
+            (dst as *mut u32).write_unaligned(v);
+        } else if total_bytes >= 2 {
+            let lo = (src as *const u16).read_unaligned();
+            let hi = (src.add(total_bytes - 2) as *const u16).read_unaligned();
+            (dst as *mut u16).write_unaligned(lo);
+            (dst.add(total_bytes - 2) as *mut u16).write_unaligned(hi);
+        } else if total_bytes == 1 {
+            *dst = *src;
+        }
+    }
+}
+
+#[inline(always)]
+fn read_fixed_pod_elems<const K: usize, T: bytemuck::Pod, I: DataInput>(
+    input: &mut I,
+) -> Result<Vec<T>> {
+    let mut tmp: [T; K] = [T::zeroed(); K];
+    input.read_bytes(bytemuck::cast_slice_mut(&mut tmp))?;
+    let mut vec: Vec<T> = Vec::with_capacity(K);
+    // SAFETY: `T: bytemuck::Pod` has no Drop glue or validity invariants;
+    // `Vec::with_capacity(K)` guarantees `vec.as_mut_ptr()` is aligned and valid
+    // for `K` writable `T` values; `tmp` holds `K` initialized `T` values and
+    // cannot overlap the freshly allocated `vec` buffer.
+    unsafe {
+        std::ptr::copy_nonoverlapping(tmp.as_ptr(), vec.as_mut_ptr(), K);
+        vec.set_len(K);
+    }
+    Ok(vec)
+}
+
+#[cold]
+#[inline(never)]
 fn try_alloc_large_pod_vec<T: bytemuck::Pod>(src: &[u8], len: usize) -> Result<Vec<T>> {
     let total_bytes = len
         .checked_mul(std::mem::size_of::<T>())
@@ -1320,8 +1386,9 @@ fn try_alloc_large_pod_vec<T: bytemuck::Pod>(src: &[u8], len: usize) -> Result<V
     Ok(vec)
 }
 
+#[cold]
 #[inline(never)]
-fn deserialize_pod_vec_stream<T: bytemuck::Pod, I: DataInput>(
+fn deserialize_pod_vec_stream_large<T: bytemuck::Pod, I: DataInput>(
     input: &mut I,
     len: usize,
 ) -> Result<Vec<T>> {
@@ -1360,9 +1427,11 @@ fn deserialize_pod_vec<T: bytemuck::Pod, I: DataInput>(
         return Ok(Vec::new());
     }
     let elem_size = std::mem::size_of::<T>();
-    if let Some(total_bytes) = len.checked_mul(elem_size)
-        && let Some(src) = input.borrow_bytes(total_bytes)?
-    {
+    let total_bytes = match len.checked_mul(elem_size) {
+        Some(b) => b,
+        None => return Err(pod_vec_len_overflow_err()),
+    };
+    if let Some(src) = input.borrow_bytes(total_bytes)? {
         if src.len() != total_bytes {
             return Err(bad_borrow_len_err());
         }
@@ -1375,14 +1444,52 @@ fn deserialize_pod_vec<T: bytemuck::Pod, I: DataInput>(
         // `vec.as_mut_ptr()` is aligned and valid for `total_bytes = len * size_of::<T>()`
         // writable bytes; `src` is a live `&[u8]` of exact length `total_bytes`
         // checked above; the freshly allocated `vec` buffer cannot overlap `src`.
-        // After `copy_nonoverlapping`, all `len` elements are initialized.
+        // After `copy_pod_bytes_inline`, all `len` elements are initialized.
         unsafe {
-            std::ptr::copy_nonoverlapping(src.as_ptr(), vec.as_mut_ptr() as *mut u8, total_bytes);
+            copy_pod_bytes_inline(src.as_ptr(), vec.as_mut_ptr() as *mut u8, total_bytes);
             vec.set_len(len);
         }
         return Ok(vec);
     }
-    deserialize_pod_vec_stream(input, len)
+    if let Some(rem) = input.remaining_bytes()
+        && (total_bytes as u64) > rem
+    {
+        return Err(short_input(total_bytes, rem));
+    }
+    match len {
+        1 => return read_fixed_pod_elems::<1, T, I>(input),
+        2 => return read_fixed_pod_elems::<2, T, I>(input),
+        3 => return read_fixed_pod_elems::<3, T, I>(input),
+        4 => return read_fixed_pod_elems::<4, T, I>(input),
+        _ => {}
+    }
+    if total_bytes <= 128 {
+        let mut tmp = [0u8; 128];
+        input.read_bytes(&mut tmp[..total_bytes])?;
+        let mut vec: Vec<T> = Vec::with_capacity(len);
+        // SAFETY: `T: bytemuck::Pod`, `vec` has capacity >= `len` (`total_bytes`
+        // writable bytes), `tmp[..total_bytes]` was initialized by `read_bytes`,
+        // and the stack buffer cannot overlap the heap allocation.
+        unsafe {
+            copy_pod_bytes_inline(tmp.as_ptr(), vec.as_mut_ptr() as *mut u8, total_bytes);
+            vec.set_len(len);
+        }
+        return Ok(vec);
+    }
+    if total_bytes <= 512 {
+        let mut tmp = [0u8; 512];
+        input.read_bytes(&mut tmp[..total_bytes])?;
+        let mut vec: Vec<T> = Vec::with_capacity(len);
+        // SAFETY: `T: bytemuck::Pod`, `vec` has capacity >= `len` (`total_bytes`
+        // writable bytes), `tmp[..total_bytes]` was initialized by `read_bytes`,
+        // and the stack buffer cannot overlap the heap allocation.
+        unsafe {
+            std::ptr::copy_nonoverlapping(tmp.as_ptr(), vec.as_mut_ptr() as *mut u8, total_bytes);
+            vec.set_len(len);
+        }
+        return Ok(vec);
+    }
+    deserialize_pod_vec_stream_large(input, len)
 }
 
 // Implementations for basic types to make them SerializableType
@@ -1610,7 +1717,7 @@ impl SerializableType for u8 {
         len: usize,
         out: &mut Vec<Self>,
     ) -> Result<bool> {
-        *out = input.read_vec(len)?;
+        *out = deserialize_pod_vec(input, len)?;
         Ok(true)
     }
 }
