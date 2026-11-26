@@ -7,6 +7,7 @@ use crate::algorithms::{Algorithm, AlgorithmStats};
 use crate::error::Result;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use std::collections::binary_heap::PeekMut;
 use std::time::Instant;
 
 /// Configuration for multi-way merge operations
@@ -66,6 +67,7 @@ impl<'a, T> MergeSource<T> for SliceSource<'a, T>
 where
     T: Clone,
 {
+    #[inline]
     fn next(&mut self) -> Option<T> {
         if self.index < self.data.len() {
             let item = self.data[self.index].clone();
@@ -111,6 +113,7 @@ impl<T> MergeSource<T> for VectorSource<T>
 where
     T: Clone,
 {
+    #[inline]
     fn next(&mut self) -> Option<T> {
         if self.index < self.data.len() {
             let item = self.data[self.index].clone();
@@ -145,6 +148,7 @@ impl<T> PartialEq for HeapEntry<T>
 where
     T: PartialEq,
 {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
         self.item == other.item && self.source_id == other.source_id
     }
@@ -154,13 +158,46 @@ impl<T> Eq for HeapEntry<T> where T: Eq {}
 
 impl<T> PartialOrd for HeapEntry<T>
 where
-    T: PartialOrd,
+    T: Ord,
 {
+    #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        // Reverse order for min-heap behavior; break ties by smaller source_id first.
-        match other.item.partial_cmp(&self.item) {
-            Some(Ordering::Equal) => other.source_id.partial_cmp(&self.source_id),
-            ord => ord,
+        Some(self.cmp(other))
+    }
+
+    #[inline]
+    fn lt(&self, other: &Self) -> bool {
+        match other.item.cmp(&self.item) {
+            Ordering::Less => true,
+            Ordering::Equal => other.source_id < self.source_id,
+            Ordering::Greater => false,
+        }
+    }
+
+    #[inline]
+    fn le(&self, other: &Self) -> bool {
+        match other.item.cmp(&self.item) {
+            Ordering::Less => true,
+            Ordering::Equal => other.source_id <= self.source_id,
+            Ordering::Greater => false,
+        }
+    }
+
+    #[inline]
+    fn gt(&self, other: &Self) -> bool {
+        match other.item.cmp(&self.item) {
+            Ordering::Greater => true,
+            Ordering::Equal => other.source_id > self.source_id,
+            Ordering::Less => false,
+        }
+    }
+
+    #[inline]
+    fn ge(&self, other: &Self) -> bool {
+        match other.item.cmp(&self.item) {
+            Ordering::Greater => true,
+            Ordering::Equal => other.source_id >= self.source_id,
+            Ordering::Less => false,
         }
     }
 }
@@ -169,6 +206,7 @@ impl<T> Ord for HeapEntry<T>
 where
     T: Ord,
 {
+    #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
         // Reverse order for min-heap behavior; break ties by smaller source_id first.
         other
@@ -253,8 +291,15 @@ impl MultiWayMerge {
         T: Ord + Clone,
         S: MergeSource<T>,
     {
-        let mut heap = BinaryHeap::new();
+        let mut heap = BinaryHeap::with_capacity(sources.len());
         let mut result = Vec::new();
+        if let Some(total_hint) = sources
+            .iter()
+            .try_fold(0usize, |acc, s| acc.checked_add(s.remaining_hint()?))
+            && total_hint > 0
+        {
+            let _ = result.try_reserve(total_hint);
+        }
 
         // Initialize heap with first item from each source
         for (id, source) in sources.iter_mut().enumerate() {
@@ -266,16 +311,46 @@ impl MultiWayMerge {
             }
         }
 
-        // Merge process
-        while let Some(entry) = heap.pop() {
-            result.push(entry.item);
+        // Replace-root merge: while >= 2 active sources exist, mutate the root in
+        // place via `PeekMut` so each distinct key does one `sift_down(0)` instead
+        // of `pop()` + `push()`. Consecutive equal keys from the same source keep
+        // the exact same `(item, source_id)` minimum and emit with zero heap sifts.
+        while heap.len() > 1 {
+            let Some(mut top) = heap.peek_mut() else {
+                break;
+            };
+            let source_id = top.source_id;
+            let Some(src) = sources.get_mut(source_id) else {
+                let entry = PeekMut::pop(top);
+                result.push(entry.item);
+                continue;
+            };
+            loop {
+                match src.next() {
+                    Some(next_item) => {
+                        let same_key = next_item.cmp(&top.item) == Ordering::Equal;
+                        let emitted = std::mem::replace(&mut top.item, next_item);
+                        result.push(emitted);
+                        if !same_key {
+                            break;
+                        }
+                    }
+                    None => {
+                        let entry = PeekMut::pop(top);
+                        result.push(entry.item);
+                        break;
+                    }
+                }
+            }
+        }
 
-            // Get next item from the same source
-            if let Some(next_item) = sources[entry.source_id].next() {
-                heap.push(HeapEntry {
-                    item: next_item,
-                    source_id: entry.source_id,
-                });
+        // Drain the final remaining source directly without heap operations
+        if let Some(last) = heap.pop() {
+            result.push(last.item);
+            if let Some(src) = sources.get_mut(last.source_id) {
+                while let Some(item) = src.next() {
+                    result.push(item);
+                }
             }
         }
 
