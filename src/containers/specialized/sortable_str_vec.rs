@@ -380,32 +380,166 @@ impl SortableStrVec {
         Ok(())
     }
 
-    /// Fast comparison sort using iterative 8-byte big-endian prefix-key sorting.
+    /// Fast comparison sort using inline ordered-input detection, iterative
+    /// 8-byte big-endian prefix-key sorting, and 3-way pivot partitioning on
+    /// dominant shared-prefix runs.
     ///
-    /// Sorting `(prefix: u64, idx: usize)` pairs by `prefix` alone keeps the
-    /// monomorphized sort functions tiny and CGU-insensitive, resolving almost
-    /// all comparisons in registers without chasing `entries` or `arena`. Any
-    /// contiguous sub-run sharing the same 8-byte prefix is refined iteratively
-    /// on subsequent 8-byte windows (skipping any run-local common prefix),
-    /// handling short strings, embedded NULs, duplicates, and long shared
-    /// prefixes in exact lexicographic order without recursion or `unsafe`.
+    /// - Tiny inputs (`n <= 8`) sort directly into `sorted_indices` with zero
+    ///   temporary heap allocations.
+    /// - Already-ordered inputs (ascending, descending, all-equal, or
+    ///   descending with equal neighbours) finish in `n - 1` inline 8-byte
+    ///   comparisons with no key buffer.
+    /// - General inputs sort `(prefix: u64, idx: usize)` pairs by `prefix`
+    ///   alone (keeping monomorphized sort codegen tiny and CGU-insensitive),
+    ///   refining colliding sub-runs iteratively with endpoint-sampled
+    ///   doubling-window common-prefix skipping (`run_common_prefix`) and
+    ///   falling back to 3-way Dutch National Flag partitioning whenever a
+    ///   pass fails to split a dominant bucket (`>= 75%` of the run).
     fn fast_comparison_sort(&mut self) -> Result<()> {
         let arena = self.arena.as_slice();
         let entries = self.entries.as_slice();
         let n = entries.len();
 
-        let mut keys: Vec<(u64, usize)> = (0..n).map(|idx| (0u64, idx)).collect();
-        let mut stack: Vec<(usize, usize, usize)> = Vec::new();
-        stack.push((0, n, 0));
+        // Tiny fast path (`n <= 8`): sort directly into `sorted_indices` with
+        // zero temporary heap allocations (eliminates per-call alloc overhead
+        // on 2..8 element vectors).
+        if n <= 8 {
+            if self.sorted_indices.capacity() < n {
+                self.sorted_indices = Vec::with_capacity(n);
+            } else {
+                self.sorted_indices.clear();
+            }
+            if n == 2 {
+                let a = Self::entry_bytes(arena, entries, 0);
+                let b = Self::entry_bytes(arena, entries, 1);
+                if Self::cmp_bytes_fast(a, b) == Ordering::Greater {
+                    self.sorted_indices.push(1);
+                    self.sorted_indices.push(0);
+                } else {
+                    self.sorted_indices.push(0);
+                    self.sorted_indices.push(1);
+                }
+                return Ok(());
+            }
+            self.sorted_indices.extend(0..n);
+            let idx_slice = self.sorted_indices.as_mut_slice();
+            for i in 1..n {
+                let key_idx = idx_slice[i];
+                let key_bytes = Self::entry_bytes(arena, entries, key_idx);
+                let key_w0 = Self::first_u64_be(key_bytes);
+                let mut j = i;
+                while j > 0 {
+                    let prev_idx = idx_slice[j - 1];
+                    let prev_bytes = Self::entry_bytes(arena, entries, prev_idx);
+                    let prev_w0 = Self::first_u64_be(prev_bytes);
+                    let ord = if prev_w0 != key_w0 {
+                        prev_w0.cmp(&key_w0)
+                    } else {
+                        Self::cmp_bytes_after_first8(prev_bytes, key_bytes)
+                    };
+                    if ord == Ordering::Greater {
+                        idx_slice[j] = prev_idx;
+                        j -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                idx_slice[j] = key_idx;
+            }
+            return Ok(());
+        }
 
-        while let Some((lo, hi, depth)) = stack.pop() {
+        // Fast already-ordered detection (`n - 1` inline 8-byte comparisons,
+        // no temporary key allocation). Recognizes ascending, descending,
+        // all-equal, and descending-with-equal-neighbours inputs.
+        let mut prev = Self::entry_bytes(arena, entries, 0);
+        let mut prev_w0 = Self::first_u64_be(prev);
+        let mut scan_i = 1usize;
+        let mut first_dir = Ordering::Equal;
+        while scan_i < n {
+            let cur = Self::entry_bytes(arena, entries, scan_i);
+            let cur_w0 = Self::first_u64_be(cur);
+            let ord = if prev_w0 != cur_w0 {
+                prev_w0.cmp(&cur_w0)
+            } else {
+                Self::cmp_bytes_after_first8(prev, cur)
+            };
+            prev = cur;
+            prev_w0 = cur_w0;
+            scan_i += 1;
+            if ord != Ordering::Equal {
+                first_dir = ord;
+                break;
+            }
+        }
+
+        let ordered_asc = match first_dir {
+            Ordering::Equal => Some(true),
+            Ordering::Less => {
+                let mut ok = true;
+                while scan_i < n {
+                    let cur = Self::entry_bytes(arena, entries, scan_i);
+                    let cur_w0 = Self::first_u64_be(cur);
+                    if cur_w0 < prev_w0
+                        || (cur_w0 == prev_w0
+                            && Self::cmp_bytes_after_first8(prev, cur) == Ordering::Greater)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    prev = cur;
+                    prev_w0 = cur_w0;
+                    scan_i += 1;
+                }
+                if ok { Some(true) } else { None }
+            }
+            Ordering::Greater => {
+                let mut ok = true;
+                while scan_i < n {
+                    let cur = Self::entry_bytes(arena, entries, scan_i);
+                    let cur_w0 = Self::first_u64_be(cur);
+                    if cur_w0 > prev_w0
+                        || (cur_w0 == prev_w0
+                            && Self::cmp_bytes_after_first8(prev, cur) == Ordering::Less)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    prev = cur;
+                    prev_w0 = cur_w0;
+                    scan_i += 1;
+                }
+                if ok { Some(false) } else { None }
+            }
+        };
+
+        if let Some(is_asc) = ordered_asc {
+            if self.sorted_indices.capacity() < n {
+                self.sorted_indices = Vec::with_capacity(n);
+            } else {
+                self.sorted_indices.clear();
+            }
+            if is_asc {
+                self.sorted_indices.extend(0..n);
+            } else {
+                self.sorted_indices.extend((0..n).rev());
+            }
+            return Ok(());
+        }
+
+        let mut keys: Vec<(u64, usize)> = (0..n).map(|idx| (0u64, idx)).collect();
+        let mut stack: Vec<(usize, usize, usize, bool)> = Vec::new();
+        let mut current = Some((0usize, n, 0usize, false));
+
+        while let Some((lo, hi, depth, prefer_partition)) = current.take().or_else(|| stack.pop()) {
             let Some(run) = keys.get_mut(lo..hi) else {
                 continue;
             };
-            if run.len() <= 1 {
+            let run_len = run.len();
+            if run_len <= 1 {
                 continue;
             }
-            if run.len() == 2 {
+            if run_len == 2 {
                 if let (Some(&(_, a)), Some(&(_, b))) = (run.first(), run.get(1))
                     && Self::cmp_entries_from(arena, entries, a, b, depth) == Ordering::Greater
                 {
@@ -415,8 +549,37 @@ impl SortableStrVec {
             }
 
             // Skip any common prefix shared by every entry in this run.
-            // On distinct strings this breaks on the 2nd element in O(1).
+            // Endpoint-first sampling drops `lcp` to 0 in O(1) when strays
+            // sit at the ends (sorted/nearsorted ladders and deep directories),
+            // and a doubling window bounds scan work to O(prefix skipped).
             let base = Self::run_common_prefix(arena, entries, run, depth);
+
+            // If the prior pass failed to split a dominant bucket and the
+            // run-local LCP did not jump forward by at least a full 8-byte
+            // word, break the degeneracy (deep dir ladders, NUL chains,
+            // heavy duplicates with outliers) via 3-way pivot partitioning.
+            if prefer_partition && base < depth + 8 && run_len >= 16 {
+                let (lt_end, gt_start) = Self::partition_three_way(arena, entries, run, base);
+                let left_len = lt_end;
+                let right_len = run_len - gt_start;
+                // Push larger partition first so stack depth stays O(log n).
+                if left_len >= right_len {
+                    if left_len > 1 {
+                        stack.push((lo, lo + lt_end, base, true));
+                    }
+                    if right_len > 1 {
+                        stack.push((lo + gt_start, hi, base, true));
+                    }
+                } else {
+                    if right_len > 1 {
+                        stack.push((lo + gt_start, hi, base, true));
+                    }
+                    if left_len > 1 {
+                        stack.push((lo, lo + lt_end, base, true));
+                    }
+                }
+                continue;
+            }
 
             // Load the next 8-byte big-endian distinguishing window for each entry.
             for (prefix, idx) in run.iter_mut() {
@@ -429,7 +592,7 @@ impl SortableStrVec {
             // Refine any contiguous sub-runs that collided on the 8-byte prefix.
             let next_depth = base + 8;
             let mut i = 0usize;
-            while i < run.len() {
+            while i < run_len {
                 let p = run.get(i).map_or(0, |&(k, _)| k);
                 let mut j = i + 1;
                 while let Some(&(k, _)) = run.get(j) {
@@ -475,19 +638,114 @@ impl SortableStrVec {
                     }
                     let long_len = sub.len() - short_end;
                     if long_len > 1 {
-                        stack.push((lo + i + short_end, lo + j, next_depth));
+                        let dominant = long_len >= 16
+                            && long_len.saturating_mul(4) >= run_len.saturating_mul(3);
+                        stack.push((lo + i + short_end, lo + j, next_depth, dominant));
                     }
                 }
                 i = j;
             }
         }
 
-        self.sorted_indices.clear();
-        self.sorted_indices.reserve(keys.len());
+        if self.sorted_indices.capacity() < keys.len() {
+            self.sorted_indices = Vec::with_capacity(keys.len());
+        } else {
+            self.sorted_indices.clear();
+        }
         self.sorted_indices
             .extend(keys.into_iter().map(|(_, idx)| idx));
 
         Ok(())
+    }
+
+    #[inline(always)]
+    fn entry_bytes<'a>(arena: &'a [u8], entries: &[CompactEntry], idx: usize) -> &'a [u8] {
+        let Some(entry) = entries.get(idx) else {
+            return &[];
+        };
+        let base = entry.offset();
+        let len = entry.length();
+        arena.get(base..base + len).unwrap_or(&[])
+    }
+
+    #[inline(always)]
+    fn first_u64_be(bytes: &[u8]) -> u64 {
+        if let Some(first8) = bytes.first_chunk::<8>() {
+            u64::from_be_bytes(*first8)
+        } else {
+            let mut buf = [0u8; 8];
+            if let Some(dst) = buf.get_mut(..bytes.len()) {
+                dst.copy_from_slice(bytes);
+            }
+            u64::from_be_bytes(buf)
+        }
+    }
+
+    /// Finish lexicographic comparison of `a` and `b` given `first_u64_be(a) == first_u64_be(b)`.
+    ///
+    /// When either slice has length `< 8`, the shorter slice is guaranteed to be
+    /// an exact prefix of the longer one (matching bytes and trailing NULs), so
+    /// length order matches lexicographic order exactly. For lengths up to 40
+    /// bytes (12-byte words and typical URLs), compares remaining 8B/4B words
+    /// inline to avoid `memcmp@plt` overhead; longer shared prefixes delegate to
+    /// `slice::cmp` (SIMD `memcmp`).
+    #[inline]
+    fn cmp_bytes_after_first8(a: &[u8], b: &[u8]) -> Ordering {
+        if a.len() < 8 || b.len() < 8 {
+            return a.len().cmp(&b.len());
+        }
+        let min_len = a.len().min(b.len());
+        let inline_end = min_len.min(40);
+        let mut off = 8usize;
+        while off + 8 <= inline_end {
+            if let (Some(ac), Some(bc)) = (
+                a.get(off..off + 8).and_then(|s| s.first_chunk::<8>()),
+                b.get(off..off + 8).and_then(|s| s.first_chunk::<8>()),
+            ) {
+                let aw = u64::from_be_bytes(*ac);
+                let bw = u64::from_be_bytes(*bc);
+                if aw != bw {
+                    return aw.cmp(&bw);
+                }
+            }
+            off += 8;
+        }
+        if min_len <= 40 {
+            if off + 4 <= min_len
+                && let (Some(ac), Some(bc)) = (
+                    a.get(off..off + 4).and_then(|s| s.first_chunk::<4>()),
+                    b.get(off..off + 4).and_then(|s| s.first_chunk::<4>()),
+                )
+            {
+                let aw = u32::from_be_bytes(*ac);
+                let bw = u32::from_be_bytes(*bc);
+                if aw != bw {
+                    return aw.cmp(&bw);
+                }
+                off += 4;
+            }
+            while off < min_len {
+                let ab = a.get(off).copied().unwrap_or(0);
+                let bb = b.get(off).copied().unwrap_or(0);
+                if ab != bb {
+                    return ab.cmp(&bb);
+                }
+                off += 1;
+            }
+            return a.len().cmp(&b.len());
+        }
+        a.get(off..).unwrap_or(&[]).cmp(b.get(off..).unwrap_or(&[]))
+    }
+
+    #[inline(always)]
+    fn cmp_bytes_fast(a: &[u8], b: &[u8]) -> Ordering {
+        let aw = Self::first_u64_be(a);
+        let bw = Self::first_u64_be(b);
+        if aw != bw {
+            aw.cmp(&bw)
+        } else {
+            Self::cmp_bytes_after_first8(a, b)
+        }
     }
 
     #[inline]
@@ -510,16 +768,42 @@ impl SortableStrVec {
 
     #[inline]
     fn load_prefix_key(arena: &[u8], entries: &[CompactEntry], idx: usize, offset: usize) -> u64 {
-        let tail = Self::entry_tail(arena, entries, idx, offset);
-        if let Some(first8) = tail.first_chunk::<8>() {
-            u64::from_be_bytes(*first8)
-        } else {
-            let mut buf = [0u8; 8];
-            if let Some(dst) = buf.get_mut(..tail.len()) {
-                dst.copy_from_slice(tail);
-            }
-            u64::from_be_bytes(buf)
+        Self::first_u64_be(Self::entry_tail(arena, entries, idx, offset))
+    }
+
+    #[inline]
+    fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+        let max_len = a.len().min(b.len());
+        if max_len == 0 {
+            return 0;
         }
+        if a.get(..max_len) == b.get(..max_len) {
+            return max_len;
+        }
+        let mut matched = 0usize;
+        // Advance in 64-byte SIMD-friendly slice comparisons first.
+        while matched + 64 <= max_len
+            && a.get(matched..matched + 64) == b.get(matched..matched + 64)
+        {
+            matched += 64;
+        }
+        while matched + 8 <= max_len {
+            let a_w = a
+                .get(matched..matched + 8)
+                .and_then(|s| s.first_chunk::<8>());
+            let b_w = b
+                .get(matched..matched + 8)
+                .and_then(|s| s.first_chunk::<8>());
+            if a_w == b_w {
+                matched += 8;
+            } else {
+                break;
+            }
+        }
+        while matched < max_len && a.get(matched) == b.get(matched) {
+            matched += 1;
+        }
+        matched
     }
 
     fn run_common_prefix(
@@ -528,37 +812,157 @@ impl SortableStrVec {
         run: &[(u64, usize)],
         depth: usize,
     ) -> usize {
+        let len = run.len();
         let Some(&(_, first_idx)) = run.first() else {
             return depth;
         };
         let first_tail = Self::entry_tail(arena, entries, first_idx, depth);
-        let mut lcp = first_tail.len();
-        for &(_, idx) in run.iter().skip(1) {
-            if lcp == 0 {
-                break;
+        if first_tail.is_empty() || len <= 1 {
+            return depth;
+        }
+
+        // Sample opposite endpoints and quartiles first so ordered/nearly-ordered
+        // runs with trailing strays drop `lcp_cap` to its true bound in O(1)
+        // before scanning the interior.
+        let mut lcp_cap = first_tail.len();
+        let samples = [len - 1, len / 2, len / 4, (len * 3) / 4];
+        for &pos in &samples {
+            if pos == 0 || pos >= len {
+                continue;
             }
-            let tail = Self::entry_tail(arena, entries, idx, depth);
-            let max_len = lcp.min(tail.len());
-            let mut matched = 0usize;
-            while matched + 8 <= max_len {
-                let a_w = first_tail
-                    .get(matched..matched + 8)
-                    .and_then(|s| s.first_chunk::<8>());
-                let b_w = tail
-                    .get(matched..matched + 8)
-                    .and_then(|s| s.first_chunk::<8>());
-                if a_w == b_w {
-                    matched += 8;
+            if let Some(&(_, idx)) = run.get(pos) {
+                let tail = Self::entry_tail(arena, entries, idx, depth);
+                let limit = lcp_cap.min(tail.len());
+                if first_tail.get(..limit) != tail.get(..limit) {
+                    lcp_cap =
+                        Self::common_prefix_len(first_tail.get(..lcp_cap).unwrap_or(&[]), tail);
                 } else {
+                    lcp_cap = limit;
+                }
+                if lcp_cap == 0 {
+                    return depth;
+                }
+            }
+        }
+
+        // Single direct pass for common prefixes <= 64 bytes (zero multi-window
+        // overhead on URLs and 64-byte shared-prefix corpora), and a doubling
+        // window starting at 64 bytes for longer shared prefixes so an unseen
+        // interior stray never rescans kilobytes per string.
+        let mut agreed = 0usize;
+        let mut window = 64usize;
+        while agreed < lcp_cap {
+            let limit = agreed.saturating_add(window).min(lcp_cap);
+            let want = first_tail.get(agreed..limit).unwrap_or(&[]);
+            let mut common = want.len();
+            for &(_, idx) in run.iter().skip(1) {
+                let tail = Self::entry_tail(arena, entries, idx, depth);
+                let got = tail.get(agreed..).unwrap_or(&[]);
+                if got.len() >= common && got.get(..common) == want.get(..common) {
+                    continue;
+                }
+                common = Self::common_prefix_len(want.get(..common).unwrap_or(&[]), got);
+                if common == 0 {
                     break;
                 }
             }
-            while matched < max_len && first_tail.get(matched) == tail.get(matched) {
-                matched += 1;
+            agreed += common;
+            if common < want.len() {
+                break;
             }
-            lcp = matched;
+            window = window.saturating_mul(2);
         }
-        depth + lcp
+        depth + agreed
+    }
+
+    #[inline]
+    fn median3_pos(
+        arena: &[u8],
+        entries: &[CompactEntry],
+        run: &[(u64, usize)],
+        a: usize,
+        b: usize,
+        c: usize,
+        depth: usize,
+    ) -> usize {
+        let ia = run.get(a).map_or(0, |&(_, idx)| idx);
+        let ib = run.get(b).map_or(0, |&(_, idx)| idx);
+        let ic = run.get(c).map_or(0, |&(_, idx)| idx);
+        let ab = Self::cmp_entries_from(arena, entries, ia, ib, depth) == Ordering::Greater;
+        let bc = Self::cmp_entries_from(arena, entries, ib, ic, depth) == Ordering::Greater;
+        if ab == bc {
+            b
+        } else {
+            let ac = Self::cmp_entries_from(arena, entries, ia, ic, depth) == Ordering::Greater;
+            if ab != ac { a } else { c }
+        }
+    }
+
+    /// 3-way Dutch National Flag partition of `run` around a median-of-3 /
+    /// Tukey-ninther pivot compared from byte offset `depth`.
+    ///
+    /// Returns `(lt_end, gt_start)` where:
+    /// - `run[..lt_end]` are strictly `< pivot`
+    /// - `run[lt_end..gt_start]` are equal to `pivot` (already finalized)
+    /// - `run[gt_start..]` are strictly `> pivot`
+    fn partition_three_way(
+        arena: &[u8],
+        entries: &[CompactEntry],
+        run: &mut [(u64, usize)],
+        depth: usize,
+    ) -> (usize, usize) {
+        let len = run.len();
+        let mid = len / 2;
+        let pivot_pos = if len >= 128 {
+            let step = len / 8;
+            let m1 = Self::median3_pos(arena, entries, run, 0, step, step * 2, depth);
+            let m2 = Self::median3_pos(arena, entries, run, mid - step, mid, mid + step, depth);
+            let m3 = Self::median3_pos(
+                arena,
+                entries,
+                run,
+                len - 1 - step * 2,
+                len - 1 - step,
+                len - 1,
+                depth,
+            );
+            Self::median3_pos(arena, entries, run, m1, m2, m3, depth)
+        } else {
+            Self::median3_pos(arena, entries, run, 0, mid, len - 1, depth)
+        };
+
+        let pivot_idx = run.get(pivot_pos).map_or(0, |&(_, idx)| idx);
+        let pivot_tail = Self::entry_tail(arena, entries, pivot_idx, depth);
+        let pivot_w0 = Self::first_u64_be(pivot_tail);
+
+        let mut lt = 0usize;
+        let mut i = 0usize;
+        let mut gt = len;
+        while i < gt {
+            let cur_idx = run.get(i).map_or(0, |&(_, idx)| idx);
+            let cur_tail = Self::entry_tail(arena, entries, cur_idx, depth);
+            let cur_w0 = Self::first_u64_be(cur_tail);
+            let ord = if cur_w0 != pivot_w0 {
+                cur_w0.cmp(&pivot_w0)
+            } else {
+                Self::cmp_bytes_after_first8(cur_tail, pivot_tail)
+            };
+            match ord {
+                Ordering::Less => {
+                    run.swap(lt, i);
+                    lt += 1;
+                    i += 1;
+                }
+                Ordering::Greater => {
+                    gt -= 1;
+                    run.swap(i, gt);
+                }
+                Ordering::Equal => {
+                    i += 1;
+                }
+            }
+        }
+        (lt, gt)
     }
 
     #[inline]
@@ -571,7 +975,7 @@ impl SortableStrVec {
     ) -> Ordering {
         let tail_a = Self::entry_tail(arena, entries, a, depth);
         let tail_b = Self::entry_tail(arena, entries, b, depth);
-        tail_a.cmp(tail_b)
+        Self::cmp_bytes_fast(tail_a, tail_b)
     }
 
     /// Sort strings in lexicographic order (convenience alias)
@@ -1241,5 +1645,111 @@ mod tests {
         mixed.sort();
         let mactual: Vec<String> = mvec.iter_sorted().map(str::to_string).collect();
         assert_eq!(mactual, mixed);
+    }
+
+    #[test]
+    fn test_t310_r4_ordered_and_tiny_fast_paths() {
+        let check_case = |label: &str, input: &[String]| {
+            let mut v = SortableStrVec::new();
+            for s in input {
+                v.push_str(s).unwrap();
+            }
+            v.sort().unwrap();
+            let mut expected = input.to_vec();
+            expected.sort();
+            let actual: Vec<String> = v.iter_sorted().map(str::to_string).collect();
+            assert_eq!(actual, expected, "mismatch on {label}");
+            for (i, s) in input.iter().enumerate() {
+                assert_eq!(
+                    v.get(i),
+                    Some(s.as_str()),
+                    "insertion order changed on {label}"
+                );
+            }
+        };
+
+        // 1. Already sorted (short, >8B, shared prefix, embedded NUL)
+        let sorted_words: Vec<String> = (0..64).map(|i| format!("word_{i:06}_tail")).collect();
+        check_case("sorted_words", &sorted_words);
+        let sorted_short: Vec<String> =
+            ["", "\0", "\0\0", "a", "a\0", "a\0a", "ab", "b", "ba", "bb"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        check_case("sorted_short_nul", &sorted_short);
+
+        // 2. Strictly reversed
+        let mut reversed_words = sorted_words.clone();
+        reversed_words.reverse();
+        check_case("reversed_words", &reversed_words);
+        let mut reversed_short = sorted_short.clone();
+        reversed_short.reverse();
+        check_case("reversed_short_nul", &reversed_short);
+
+        // 3. All equal (short, >8B, long shared prefix)
+        check_case("all_equal_short", &vec!["abc".to_string(); 32]);
+        check_case("all_equal_12b", &vec!["abcdefghijkl".to_string(); 32]);
+        check_case("all_equal_1k", &vec!["q".repeat(1024); 32]);
+
+        // 4. Equal neighbours inside descending input (including leading & trailing ties)
+        let desc_with_ties: Vec<String> = [
+            "zebra_000001",
+            "zebra_000001",
+            "mango_000002",
+            "mango_000002",
+            "mango_000002",
+            "delta_000003",
+            "alpha_000004",
+            "alpha_000004",
+            "a\0",
+            "a\0",
+            "a",
+            "a",
+            "",
+            "",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        check_case("desc_with_equal_neighbours", &desc_with_ties);
+
+        // 5. Leading equal prefix followed by ascending/descending then late inversion
+        let mut eq_then_asc_break: Vec<String> = vec!["mid_00000000".to_string(); 5];
+        eq_then_asc_break.extend((1..20).map(|i| format!("mid_{i:08}")));
+        eq_then_asc_break.push("aaa_00000000".to_string());
+        check_case("eq_then_asc_late_inversion", &eq_then_asc_break);
+
+        let mut eq_then_desc_break: Vec<String> = vec!["mid_99999999".to_string(); 5];
+        eq_then_desc_break.extend((0..20).rev().map(|i| format!("mid_{i:08}")));
+        eq_then_desc_break.push("zzz_99999999".to_string());
+        check_case("eq_then_desc_late_inversion", &eq_then_desc_break);
+
+        // 6. Tiny vectors n = 2..=9 (sorted, reversed, equal, shuffled, NUL prefixes)
+        for n in 2..=9 {
+            let asc: Vec<String> = (0..n).map(|i| format!("k_{i:02}_abcdef")).collect();
+            check_case(&format!("tiny_asc_{n}"), &asc);
+            let mut rev = asc.clone();
+            rev.reverse();
+            check_case(&format!("tiny_rev_{n}"), &rev);
+            check_case(
+                &format!("tiny_eq_{n}"),
+                &vec!["same_string_0".to_string(); n],
+            );
+            let mut nul_mix: Vec<String> = (0..n).map(|i| format!("a{}", "\0".repeat(i))).collect();
+            nul_mix.reverse();
+            check_case(&format!("tiny_nul_rev_{n}"), &nul_mix);
+        }
+
+        // 7. Ladder + deep directory chain triggering 3-way partition fallback
+        let spine = "a".repeat(256);
+        let mut ladder: Vec<String> = (0..64).map(|i| format!("{spine}{i:06}")).collect();
+        for k in 0..32 {
+            ladder.push(format!("{}z", &spine[..8 * k]));
+        }
+        check_case("ladder_256_sorted", &ladder);
+        ladder.swap(5, 6);
+        check_case("ladder_256_nearsorted", &ladder);
+        ladder.reverse();
+        check_case("ladder_256_reversed", &ladder);
     }
 }
