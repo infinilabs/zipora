@@ -368,14 +368,7 @@ impl SortableStrVec {
             return Ok(());
         }
 
-        // Initialize sorted indices with optimized allocation
-        if self.sorted_indices.capacity() < self.entries.len() {
-            self.sorted_indices = Vec::with_capacity(self.entries.len());
-        }
-        self.sorted_indices.clear();
-        self.sorted_indices.extend(0..self.entries.len());
-
-        // Fast path: Always use optimized comparison sort
+        // Fast path: Always use optimized prefix-key comparison sort
         // Analysis shows comparison sort is fastest for typical string workloads
         self.fast_comparison_sort()?;
 
@@ -387,116 +380,198 @@ impl SortableStrVec {
         Ok(())
     }
 
-    /// Fast comparison sort using direct byte slices
+    /// Fast comparison sort using iterative 8-byte big-endian prefix-key sorting.
+    ///
+    /// Sorting `(prefix: u64, idx: usize)` pairs by `prefix` alone keeps the
+    /// monomorphized sort functions tiny and CGU-insensitive, resolving almost
+    /// all comparisons in registers without chasing `entries` or `arena`. Any
+    /// contiguous sub-run sharing the same 8-byte prefix is refined iteratively
+    /// on subsequent 8-byte windows (skipping any run-local common prefix),
+    /// handling short strings, embedded NULs, duplicates, and long shared
+    /// prefixes in exact lexicographic order without recursion or `unsafe`.
     fn fast_comparison_sort(&mut self) -> Result<()> {
-        #[cfg(debug_assertions)]
-        {
-            // Debug mode: Use slice-based comparison with tuple optimization
-            // This avoids the overhead of unsafe code while maintaining good performance
+        let arena = self.arena.as_slice();
+        let entries = self.entries.as_slice();
+        let n = entries.len();
 
-            // Create tuples of (index, slice) to minimize repeated offset calculations
-            let mut sort_data: Vec<(usize, &[u8])> = self
-                .sorted_indices
-                .iter()
-                .map(|&idx| {
-                    let entry = &self.entries[idx];
-                    let slice = &self.arena[entry.offset()..entry.offset() + entry.length()];
-                    (idx, slice)
-                })
-                .collect();
+        let mut keys: Vec<(u64, usize)> = (0..n).map(|idx| (0u64, idx)).collect();
+        let mut stack: Vec<(usize, usize, usize)> = Vec::new();
+        stack.push((0, n, 0));
 
-            // Sort by slice comparison
-            sort_data.sort_unstable_by(|a, b| a.1.cmp(b.1));
+        while let Some((lo, hi, depth)) = stack.pop() {
+            let Some(run) = keys.get_mut(lo..hi) else {
+                continue;
+            };
+            if run.len() <= 1 {
+                continue;
+            }
+            if run.len() == 2 {
+                if let (Some(&(_, a)), Some(&(_, b))) = (run.first(), run.get(1))
+                    && Self::cmp_entries_from(arena, entries, a, b, depth) == Ordering::Greater
+                {
+                    run.swap(0, 1);
+                }
+                continue;
+            }
 
-            // Update sorted indices
-            for (i, (idx, _)) in sort_data.into_iter().enumerate() {
-                self.sorted_indices[i] = idx;
+            // Skip any common prefix shared by every entry in this run.
+            // On distinct strings this breaks on the 2nd element in O(1).
+            let base = Self::run_common_prefix(arena, entries, run, depth);
+
+            // Load the next 8-byte big-endian distinguishing window for each entry.
+            for (prefix, idx) in run.iter_mut() {
+                *prefix = Self::load_prefix_key(arena, entries, *idx, base);
+            }
+
+            // Pure `u64` key sort: minimal codegen, zero arena dereferences.
+            run.sort_unstable_by_key(|&(prefix, _)| prefix);
+
+            // Refine any contiguous sub-runs that collided on the 8-byte prefix.
+            let next_depth = base + 8;
+            let mut i = 0usize;
+            while i < run.len() {
+                let p = run.get(i).map_or(0, |&(k, _)| k);
+                let mut j = i + 1;
+                while let Some(&(k, _)) = run.get(j) {
+                    if k != p {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j - i > 1
+                    && let Some(sub) = run.get_mut(i..j)
+                {
+                    // Partition strings that ended within `[0..next_depth]` ahead
+                    // of longer strings. All strings in `sub` match across
+                    // `[0..min(len, next_depth)]` (and any padding bytes are NUL),
+                    // so `len <= next_depth` strings sort strictly by length and
+                    // strictly before all `len > next_depth` strings.
+                    let mut short_end = 0usize;
+                    let mut first_short_len: Option<usize> = None;
+                    let mut short_needs_sort = false;
+                    for pos in 0..sub.len() {
+                        let len = sub
+                            .get(pos)
+                            .and_then(|&(_, idx)| entries.get(idx))
+                            .map_or(0, CompactEntry::length);
+                        if len <= next_depth {
+                            if let Some(prev) = first_short_len {
+                                if prev != len {
+                                    short_needs_sort = true;
+                                }
+                            } else {
+                                first_short_len = Some(len);
+                            }
+                            if pos != short_end {
+                                sub.swap(pos, short_end);
+                            }
+                            short_end += 1;
+                        }
+                    }
+                    if short_needs_sort && let Some(short_slice) = sub.get_mut(..short_end) {
+                        short_slice.sort_unstable_by_key(|&(_, idx)| {
+                            entries.get(idx).map_or(0, CompactEntry::length)
+                        });
+                    }
+                    let long_len = sub.len() - short_end;
+                    if long_len > 1 {
+                        stack.push((lo + i + short_end, lo + j, next_depth));
+                    }
+                }
+                i = j;
             }
         }
 
-        #[cfg(not(debug_assertions))]
-        {
-            // Release mode: Use optimized unsafe comparison
-            let arena_ptr = self.arena.as_ptr();
-            let entries = &self.entries;
-
-            self.sorted_indices.sort_unstable_by(|&a, &b| {
-                // SAFETY: sorted_indices only contains valid indices into entries:
-                // - Indices are added via add() which pushes to entries first, then sorted_indices
-                // - Debug mode (above) uses safe bounds-checked access to verify correctness
-                // - sorted_indices.len() == entries.len() invariant maintained by add()
-                // SAFETY: a and b are valid indices < entries.len() per invariant above
-                let entry_a = unsafe { entries.get_unchecked(a) };
-                let entry_b = unsafe { entries.get_unchecked(b) };
-
-                let offset_a = entry_a.offset();
-                let offset_b = entry_b.offset();
-                let len_a = entry_a.length();
-                let len_b = entry_b.length();
-
-                // Use chunked comparison for maximum speed
-                // SAFETY: arena_ptr + offset points to valid len bytes from arena
-                unsafe {
-                    Self::fast_lexicographic_cmp(
-                        arena_ptr.add(offset_a),
-                        len_a,
-                        arena_ptr.add(offset_b),
-                        len_b,
-                    )
-                }
-            });
-        }
+        self.sorted_indices.clear();
+        self.sorted_indices.reserve(keys.len());
+        self.sorted_indices
+            .extend(keys.into_iter().map(|(_, idx)| idx));
 
         Ok(())
     }
 
-    /// Fast chunked lexicographic comparison of two arena byte slices.
-    ///
-    /// Only invoked from the release-mode (`not(debug_assertions)`) branch of
-    /// `fast_comparison_sort`; in debug builds that branch is compiled out, so the
-    /// function has no caller and reads as dead — hence the debug-only allow.
-    ///
-    /// # Safety
-    /// `a_ptr`/`b_ptr` must each be valid for reads of `a_len`/`b_len` bytes.
-    #[cfg_attr(debug_assertions, allow(dead_code))] // release-only caller: fast_comparison_sort
-    unsafe fn fast_lexicographic_cmp(
-        a_ptr: *const u8,
-        a_len: usize,
-        b_ptr: *const u8,
-        b_len: usize,
+    #[inline]
+    fn entry_tail<'a>(
+        arena: &'a [u8],
+        entries: &[CompactEntry],
+        idx: usize,
+        offset: usize,
+    ) -> &'a [u8] {
+        let Some(entry) = entries.get(idx) else {
+            return &[];
+        };
+        let len = entry.length();
+        if offset >= len {
+            return &[];
+        }
+        let base = entry.offset();
+        arena.get(base + offset..base + len).unwrap_or(&[])
+    }
+
+    #[inline]
+    fn load_prefix_key(arena: &[u8], entries: &[CompactEntry], idx: usize, offset: usize) -> u64 {
+        let tail = Self::entry_tail(arena, entries, idx, offset);
+        if let Some(first8) = tail.first_chunk::<8>() {
+            u64::from_be_bytes(*first8)
+        } else {
+            let mut buf = [0u8; 8];
+            if let Some(dst) = buf.get_mut(..tail.len()) {
+                dst.copy_from_slice(tail);
+            }
+            u64::from_be_bytes(buf)
+        }
+    }
+
+    fn run_common_prefix(
+        arena: &[u8],
+        entries: &[CompactEntry],
+        run: &[(u64, usize)],
+        depth: usize,
+    ) -> usize {
+        let Some(&(_, first_idx)) = run.first() else {
+            return depth;
+        };
+        let first_tail = Self::entry_tail(arena, entries, first_idx, depth);
+        let mut lcp = first_tail.len();
+        for &(_, idx) in run.iter().skip(1) {
+            if lcp == 0 {
+                break;
+            }
+            let tail = Self::entry_tail(arena, entries, idx, depth);
+            let max_len = lcp.min(tail.len());
+            let mut matched = 0usize;
+            while matched + 8 <= max_len {
+                let a_w = first_tail
+                    .get(matched..matched + 8)
+                    .and_then(|s| s.first_chunk::<8>());
+                let b_w = tail
+                    .get(matched..matched + 8)
+                    .and_then(|s| s.first_chunk::<8>());
+                if a_w == b_w {
+                    matched += 8;
+                } else {
+                    break;
+                }
+            }
+            while matched < max_len && first_tail.get(matched) == tail.get(matched) {
+                matched += 1;
+            }
+            lcp = matched;
+        }
+        depth + lcp
+    }
+
+    #[inline]
+    fn cmp_entries_from(
+        arena: &[u8],
+        entries: &[CompactEntry],
+        a: usize,
+        b: usize,
+        depth: usize,
     ) -> Ordering {
-        let min_len = a_len.min(b_len);
-
-        // Process 8 bytes at a time using byte array comparison
-        let chunks = min_len / 8;
-        for i in 0..chunks {
-            let offset = i * 8;
-            // Load 8 bytes as a byte array for lexicographic comparison
-            // SAFETY: offset = i*8 < chunks*8 <= min_len, pointers valid for a_len/b_len bytes
-            let a_bytes = unsafe { std::ptr::read_unaligned(a_ptr.add(offset) as *const [u8; 8]) };
-            let b_bytes = unsafe { std::ptr::read_unaligned(b_ptr.add(offset) as *const [u8; 8]) };
-
-            // Direct byte array comparison (no endianness conversion needed)
-            match a_bytes.cmp(&b_bytes) {
-                Ordering::Equal => continue,
-                other => return other,
-            }
-        }
-
-        // Handle remaining bytes
-        let remaining_start = chunks * 8;
-        for i in remaining_start..min_len {
-            // SAFETY: i < min_len <= a_len and b_len, pointers valid
-            let a_byte = unsafe { *a_ptr.add(i) };
-            let b_byte = unsafe { *b_ptr.add(i) };
-            match a_byte.cmp(&b_byte) {
-                Ordering::Equal => continue,
-                other => return other,
-            }
-        }
-
-        // Compare lengths for final decision
-        a_len.cmp(&b_len)
+        let tail_a = Self::entry_tail(arena, entries, a, depth);
+        let tail_b = Self::entry_tail(arena, entries, b, depth);
+        tail_a.cmp(tail_b)
     }
 
     /// Sort strings in lexicographic order (convenience alias)
@@ -1080,5 +1155,91 @@ mod tests {
         assert_eq!(vec.get(0), Some("alpha"));
         let (total_strings, _, _, _) = vec.stats();
         assert_eq!(total_strings, 1);
+    }
+
+    #[test]
+    fn test_t310_r2_prefix_key_sort_edge_cases() {
+        let mut inputs = vec![
+            "".to_string(),
+            "\0".to_string(),
+            "\0\0".to_string(),
+            "a".to_string(),
+            "a\0".to_string(),
+            "a\0b".to_string(),
+            "ab".to_string(),
+            "abcdefg".to_string(),
+            "abcdefg\0".to_string(),
+            "abcdefgh".to_string(),
+            "abcdefgh\0".to_string(),
+            "abcdefgh\0a".to_string(),
+            "abcdefgh0".to_string(),
+            "abcdefgh1".to_string(),
+            "https://example.com/a".to_string(),
+            "https://example.com/b".to_string(),
+            "https://example.com/a".to_string(),
+            "café".to_string(),
+            "🦀 rust".to_string(),
+            "short".to_string(),
+        ];
+        // Reverse order to exercise full sorting across all length & prefix boundaries.
+        inputs.reverse();
+
+        let mut vec = SortableStrVec::new();
+        for s in &inputs {
+            vec.push_str(s).unwrap();
+        }
+        vec.sort().unwrap();
+
+        let mut expected = inputs.clone();
+        expected.sort();
+        let actual: Vec<String> = vec.iter_sorted().map(str::to_string).collect();
+        assert_eq!(actual, expected);
+
+        // Also exercise non-zero global common prefix (> 8 bytes) with exact
+        // duplicates, NUL suffixes, and varying lengths.
+        let mut shared = vec![
+            "https://example.com/api/v1/z".to_string(),
+            "https://example.com/api/v1/".to_string(),
+            "https://example.com/api/v1/\0".to_string(),
+            "https://example.com/api/v1/a\0b".to_string(),
+            "https://example.com/api/v1/a".to_string(),
+            "https://example.com/api/v1/0123456789abcdef".to_string(),
+            "https://example.com/api/v1/0123456789abcdee".to_string(),
+            "https://example.com/api/v1/a".to_string(),
+        ];
+        let mut svec = SortableStrVec::new();
+        for s in &shared {
+            svec.push_str(s).unwrap();
+        }
+        svec.sort().unwrap();
+        shared.sort();
+        let sactual: Vec<String> = svec.iter_sorted().map(str::to_string).collect();
+        assert_eq!(sactual, shared);
+
+        // Multi-group prefix collisions with outlier (common_prefix == 0) + long identical prefix.
+        let long_prefix = "p".repeat(1024);
+        let mut mixed = vec![
+            "zzz_outlier".to_string(),
+            format!("{long_prefix}b"),
+            format!("{long_prefix}a"),
+            format!("{long_prefix}"),
+            format!("{long_prefix}\0"),
+            format!("{long_prefix}\0a"),
+            "dup_key_09".to_string(),
+            "dup_key_01".to_string(),
+            "dup_key_01".to_string(),
+            "dup_key_".to_string(),
+            "dup_key_\0".to_string(),
+            "dup_key_01\0".to_string(),
+            "".to_string(),
+        ];
+        let mut mvec = SortableStrVec::new();
+        for s in &mixed {
+            mvec.push_str(s).unwrap();
+        }
+        mvec.sort().unwrap();
+        mixed.sort();
+        let mactual: Vec<String> = mvec.iter_sorted().map(str::to_string).collect();
+        assert_eq!(mactual, mixed);
     }
 }

@@ -247,6 +247,11 @@ impl ZoSortedStrVec {
         } else {
             self.data.len()
         };
+        self.slice_at_bounds(start_pos, next_start)
+    }
+
+    #[inline]
+    fn slice_at_bounds(&self, start_pos: usize, next_start: usize) -> Option<&str> {
         let end_pos = next_start.checked_sub(1)?;
         let bytes = self.data.get(start_pos..end_pos)?;
 
@@ -339,12 +344,20 @@ impl ZoSortedStrVec {
     /// An iterator over string slices in the specified range
     pub fn range(&self, start: &str, end: &str) -> ZoSortedStrVecRange<'_> {
         let start_idx = self.lower_bound(start);
-        let end_idx = self.lower_bound(end).max(start_idx);
+        let end_idx = self.lower_bound(end).max(start_idx).min(self.len);
+        let next_start = if start_idx < end_idx {
+            self.rank_select
+                .select1(start_idx)
+                .unwrap_or(self.data.len())
+        } else {
+            self.data.len()
+        };
 
         ZoSortedStrVecRange {
             vec: self,
             current: start_idx,
-            end: end_idx.min(self.len),
+            end: end_idx,
+            next_start,
         }
     }
 
@@ -365,9 +378,15 @@ impl ZoSortedStrVec {
 
     /// Create an iterator over all strings
     pub fn iter(&self) -> ZoSortedStrVecIter<'_> {
+        let next_start = if self.len > 0 {
+            self.rank_select.select1(0).unwrap_or(self.data.len())
+        } else {
+            self.data.len()
+        };
         ZoSortedStrVecIter {
             vec: self,
             current: 0,
+            next_start,
         }
     }
 
@@ -512,19 +531,26 @@ impl ZoSortedStrVec {
 pub struct ZoSortedStrVecIter<'a> {
     vec: &'a ZoSortedStrVec,
     current: usize,
+    next_start: usize,
 }
 
 impl<'a> Iterator for ZoSortedStrVecIter<'a> {
     type Item = &'a str;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.current < self.vec.len() {
-            let result = self.vec.get(self.current);
-            self.current += 1;
-            result
-        } else {
-            None
+        if self.current >= self.vec.len {
+            return None;
         }
+        let start_pos = self.next_start;
+        self.current += 1;
+        let next_start = if self.current < self.vec.len {
+            self.vec.rank_select.select1(self.current).ok()?
+        } else {
+            self.vec.data.len()
+        };
+        self.next_start = next_start;
+        self.vec.slice_at_bounds(start_pos, next_start)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -540,19 +566,26 @@ pub struct ZoSortedStrVecRange<'a> {
     vec: &'a ZoSortedStrVec,
     current: usize,
     end: usize,
+    next_start: usize,
 }
 
 impl<'a> Iterator for ZoSortedStrVecRange<'a> {
     type Item = &'a str;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.current < self.end {
-            let result = self.vec.get(self.current);
-            self.current += 1;
-            result
-        } else {
-            None
+        if self.current >= self.end {
+            return None;
         }
+        let start_pos = self.next_start;
+        self.current += 1;
+        let next_start = if self.current < self.vec.len {
+            self.vec.rank_select.select1(self.current).ok()?
+        } else {
+            self.vec.data.len()
+        };
+        self.next_start = next_start;
+        self.vec.slice_at_bounds(start_pos, next_start)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -778,6 +811,50 @@ mod tests {
         let vec = ZoSortedStrVec::from_sorted_strings(dup_strings)?;
         let ranged: Vec<&str> = vec.range("b", "c").collect();
         assert_eq!(ranged, vec!["b", "b", "b"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_t310_r3_iter_and_range_single_select_exact() -> Result<()> {
+        let empty = ZoSortedStrVec::from_sorted_strings(vec![])?;
+        let mut empty_it = empty.iter();
+        assert_eq!(empty_it.len(), 0);
+        assert_eq!(empty_it.next(), None);
+        assert_eq!(empty.range("a", "z").len(), 0);
+
+        let single = ZoSortedStrVec::from_sorted_strings(vec!["only".to_string()])?;
+        let mut s_it = single.iter();
+        assert_eq!(s_it.len(), 1);
+        assert_eq!(s_it.next(), Some("only"));
+        assert_eq!(s_it.len(), 0);
+        assert_eq!(s_it.next(), None);
+
+        let items = vec![
+            "".to_string(),
+            "\0".to_string(),
+            "a\0b".to_string(),
+            "alpha".to_string(),
+            "beta".to_string(),
+            "beta".to_string(),
+            "gamma".to_string(),
+        ];
+        let vec = ZoSortedStrVec::from_sorted_strings(items.clone())?;
+        let mut it = vec.iter();
+        for (i, expected) in items.iter().enumerate() {
+            assert_eq!(it.len(), items.len() - i);
+            assert_eq!(it.next(), Some(expected.as_str()));
+        }
+        assert_eq!(it.len(), 0);
+        assert_eq!(it.next(), None);
+
+        let mut rng = vec.range("a\0b", "gamma");
+        assert_eq!(rng.len(), 4);
+        assert_eq!(
+            rng.by_ref().collect::<Vec<_>>(),
+            vec!["a\0b", "alpha", "beta", "beta"]
+        );
+        assert_eq!(rng.len(), 0);
+        assert_eq!(rng.next(), None);
         Ok(())
     }
 }

@@ -23,6 +23,6 @@ max_unwraps = 0
 max_expects = 76
 
 [hygiene_audit]
-max_dead_code_allows = 5
+max_dead_code_allows = 4
 max_prints = 0
 max_clippy_trait_arg_allows = 22
