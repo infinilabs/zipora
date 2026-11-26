@@ -6,8 +6,8 @@
 use crate::algorithms::{Algorithm, AlgorithmStats};
 use crate::error::Result;
 use std::cmp::Ordering;
+#[cfg(test)]
 use std::collections::BinaryHeap;
-use std::collections::binary_heap::PeekMut;
 use std::time::Instant;
 
 /// Configuration for multi-way merge operations
@@ -137,13 +137,15 @@ where
     }
 }
 
-/// Entry in the merge heap
+/// Entry in the merge heap (retained for unit test coverage of HeapEntry ordering)
+#[cfg(test)]
 #[derive(Debug)]
 struct HeapEntry<T> {
     item: T,
     source_id: usize,
 }
 
+#[cfg(test)]
 impl<T> PartialEq for HeapEntry<T>
 where
     T: PartialEq,
@@ -154,8 +156,10 @@ where
     }
 }
 
+#[cfg(test)]
 impl<T> Eq for HeapEntry<T> where T: Eq {}
 
+#[cfg(test)]
 impl<T> PartialOrd for HeapEntry<T>
 where
     T: Ord,
@@ -202,6 +206,7 @@ where
     }
 }
 
+#[cfg(test)]
 impl<T> Ord for HeapEntry<T>
 where
     T: Ord,
@@ -285,13 +290,71 @@ impl MultiWayMerge {
         Ok(result)
     }
 
-    /// Merge using a binary heap (good for moderate number of sources)
-    fn merge_heap<T, S>(&self, mut sources: Vec<S>) -> Result<Vec<T>>
+    /// Merge two non-empty active sources directly with stable tie-breaking
+    /// (`left` wins ties over `right`).
+    fn merge_two_sources<T, S>(
+        mut left_src: S,
+        mut left_head: T,
+        mut right_src: S,
+        mut right_head: T,
+        result: &mut Vec<T>,
+    ) where
+        T: Ord + Clone,
+        S: MergeSource<T>,
+    {
+        loop {
+            if left_head.cmp(&right_head) != Ordering::Greater {
+                loop {
+                    match left_src.next() {
+                        Some(next_left) => {
+                            let emitted = std::mem::replace(&mut left_head, next_left);
+                            result.push(emitted);
+                            if left_head.cmp(&right_head) == Ordering::Greater {
+                                break;
+                            }
+                        }
+                        None => {
+                            result.push(left_head);
+                            result.push(right_head);
+                            while let Some(item) = right_src.next() {
+                                result.push(item);
+                            }
+                            return;
+                        }
+                    }
+                }
+            } else {
+                loop {
+                    match right_src.next() {
+                        Some(next_right) => {
+                            let emitted = std::mem::replace(&mut right_head, next_right);
+                            result.push(emitted);
+                            if right_head.cmp(&left_head) != Ordering::Less {
+                                break;
+                            }
+                        }
+                        None => {
+                            result.push(right_head);
+                            result.push(left_head);
+                            while let Some(item) = left_src.next() {
+                                result.push(item);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Merge using a compact loser tree (1 comparison per tree level, branchless
+    /// `u32` slot swaps, left-to-right `source_id` tie stability via `(c & 1)`,
+    /// equal-key run fast path, and halving compaction as sources exhaust).
+    fn merge_heap<T, S>(&self, sources: Vec<S>) -> Result<Vec<T>>
     where
         T: Ord + Clone,
         S: MergeSource<T>,
     {
-        let mut heap = BinaryHeap::with_capacity(sources.len());
         let mut result = Vec::new();
         if let Some(total_hint) = sources
             .iter()
@@ -301,56 +364,190 @@ impl MultiWayMerge {
             let _ = result.try_reserve(total_hint);
         }
 
-        // Initialize heap with first item from each source
-        for (id, source) in sources.iter_mut().enumerate() {
+        // Collect all initially non-empty sources in original `source_id` order.
+        let mut active_sources: Vec<S> = Vec::with_capacity(sources.len());
+        let mut heads: Vec<T> = Vec::with_capacity(sources.len());
+        for mut source in sources {
             if let Some(item) = source.next() {
-                heap.push(HeapEntry {
-                    item,
-                    source_id: id,
-                });
+                active_sources.push(source);
+                heads.push(item);
             }
         }
 
-        // Replace-root merge: while >= 2 active sources exist, mutate the root in
-        // place via `PeekMut` so each distinct key does one `sift_down(0)` instead
-        // of `pop()` + `push()`. Consecutive equal keys from the same source keep
-        // the exact same `(item, source_id)` minimum and emit with zero heap sifts.
-        while heap.len() > 1 {
-            let Some(mut top) = heap.peek_mut() else {
-                break;
-            };
-            let source_id = top.source_id;
-            let Some(src) = sources.get_mut(source_id) else {
-                let entry = PeekMut::pop(top);
-                result.push(entry.item);
-                continue;
-            };
+        while active_sources.len() >= 3 {
+            let m = active_sources.len();
+            // Complete binary tree over `m` leaves at virtual indices `[m, 2m)`.
+            // Mapping slots `0..bottom` to `[p2, 2m)` and `bottom..m` to `[m, p2)`
+            // places leaves in exact left-to-right `source_id` order so every
+            // internal node's left subtree has strictly smaller `source_id`s
+            // than its right subtree.
+            let p2 = m.next_power_of_two();
+            let bottom = 2 * m - p2;
+
+            let mut losers = vec![0u32; m];
+            let mut winners = vec![0u32; 2 * m];
+            for slot in 0..m {
+                let leaf = if slot < bottom {
+                    p2 + slot
+                } else {
+                    slot + p2 - m
+                };
+                winners[leaf] = slot as u32;
+            }
+            for p in (1..m).rev() {
+                let left = winners[2 * p];
+                let right = winners[2 * p + 1];
+                if heads[left as usize].cmp(&heads[right as usize]) != Ordering::Greater {
+                    winners[p] = left;
+                    losers[p] = right;
+                } else {
+                    winners[p] = right;
+                    losers[p] = left;
+                }
+            }
+            let mut win_slot = winners[1] as usize;
+
+            // Phase 1: all `m` sources live — zero `Option` overhead, 1 comparison
+            // per tree level, branchless `u32` slot swap.
             loop {
-                match src.next() {
-                    Some(next_item) => {
-                        let same_key = next_item.cmp(&top.item) == Ordering::Equal;
-                        let emitted = std::mem::replace(&mut top.item, next_item);
-                        result.push(emitted);
-                        if !same_key {
+                let src = &mut active_sources[win_slot];
+                let head = &mut heads[win_slot];
+                let exhausted = loop {
+                    match src.next() {
+                        Some(next_item) => {
+                            let same = next_item.cmp(head) == Ordering::Equal;
+                            let emitted = std::mem::replace(head, next_item);
+                            result.push(emitted);
+                            if !same {
+                                break false;
+                            }
+                        }
+                        None => break true,
+                    }
+                };
+                if exhausted {
+                    break;
+                }
+
+                let mut w = win_slot as u32;
+                let mut c = if win_slot < bottom {
+                    p2 + win_slot
+                } else {
+                    win_slot + p2 - m
+                };
+                while c > 1 {
+                    let p = c >> 1;
+                    let l = losers[p];
+                    let ord = heads[w as usize].cmp(&heads[l as usize]);
+                    let lose =
+                        (ord == Ordering::Greater) | ((ord == Ordering::Equal) & ((c & 1) != 0));
+                    losers[p] = if lose { w } else { l };
+                    w = if lose { l } else { w };
+                    c = p;
+                }
+                win_slot = w as usize;
+            }
+
+            // Phase 2: at least one source exhausted. Move live heads into
+            // `Option<T>` and continue until half the active sources have
+            // finished (or <= 2 remain), then compact back into Phase 1.
+            let mut opt_heads: Vec<Option<T>> = heads.into_iter().map(Some).collect();
+            if let Some(item) = opt_heads[win_slot].take() {
+                result.push(item);
+            }
+            let mut live_count = m - 1;
+            let compact_at = (m / 2).max(2);
+
+            if live_count > compact_at {
+                let replay_opt =
+                    |mut w: u32, losers: &mut [u32], opt_heads: &[Option<T>]| -> usize {
+                        let slot = w as usize;
+                        let mut c = if slot < bottom {
+                            p2 + slot
+                        } else {
+                            slot + p2 - m
+                        };
+                        while c > 1 {
+                            let p = c >> 1;
+                            let l = losers[p];
+                            let lose = match (&opt_heads[w as usize], &opt_heads[l as usize]) {
+                                (Some(wi), Some(li)) => {
+                                    let ord = wi.cmp(li);
+                                    (ord == Ordering::Greater)
+                                        | ((ord == Ordering::Equal) & ((c & 1) != 0))
+                                }
+                                (None, Some(_)) => true,
+                                (_, None) => false,
+                            };
+                            losers[p] = if lose { w } else { l };
+                            w = if lose { l } else { w };
+                            c = p;
+                        }
+                        w as usize
+                    };
+
+                win_slot = replay_opt(win_slot as u32, &mut losers, &opt_heads);
+                while live_count > compact_at {
+                    let src = &mut active_sources[win_slot];
+                    let exhausted = loop {
+                        match src.next() {
+                            Some(next_item) => {
+                                if let Some(head) = opt_heads[win_slot].as_mut() {
+                                    let same = next_item.cmp(head) == Ordering::Equal;
+                                    let emitted = std::mem::replace(head, next_item);
+                                    result.push(emitted);
+                                    if !same {
+                                        break false;
+                                    }
+                                } else {
+                                    break true;
+                                }
+                            }
+                            None => {
+                                if let Some(item) = opt_heads[win_slot].take() {
+                                    result.push(item);
+                                }
+                                break true;
+                            }
+                        }
+                    };
+                    if exhausted {
+                        live_count -= 1;
+                        if live_count <= compact_at {
                             break;
                         }
                     }
-                    None => {
-                        let entry = PeekMut::pop(top);
-                        result.push(entry.item);
-                        break;
-                    }
+                    win_slot = replay_opt(win_slot as u32, &mut losers, &opt_heads);
                 }
             }
+
+            let mut next_sources = Vec::with_capacity(live_count);
+            let mut next_heads = Vec::with_capacity(live_count);
+            for (src, head_opt) in active_sources.into_iter().zip(opt_heads) {
+                if let Some(head) = head_opt {
+                    next_sources.push(src);
+                    next_heads.push(head);
+                }
+            }
+            active_sources = next_sources;
+            heads = next_heads;
         }
 
-        // Drain the final remaining source directly without heap operations
-        if let Some(last) = heap.pop() {
-            result.push(last.item);
-            if let Some(src) = sources.get_mut(last.source_id) {
-                while let Some(item) = src.next() {
-                    result.push(item);
-                }
+        // Handle remaining 0, 1, or 2 active sources directly.
+        if active_sources.len() == 2 {
+            let mut src_it = active_sources.into_iter();
+            let mut head_it = heads.into_iter();
+            if let (Some(ls), Some(rs), Some(lh), Some(rh)) =
+                (src_it.next(), src_it.next(), head_it.next(), head_it.next())
+            {
+                Self::merge_two_sources(ls, lh, rs, rh, &mut result);
+            }
+        } else if let (Some(mut last_src), Some(last_head)) =
+            (active_sources.into_iter().next(), heads.into_iter().next())
+        {
+            result.push(last_head);
+            while let Some(item) = last_src.next() {
+                result.push(item);
             }
         }
 
@@ -428,10 +625,11 @@ impl Algorithm for MultiWayMerge {
     }
 
     fn estimate_memory(&self, input_size: usize) -> usize {
-        // Estimate based on heap size and output buffer
-        let heap_size = self.config.max_merge_ways * std::mem::size_of::<HeapEntry<i32>>();
+        // Estimate based on loser-tree buffers (heads + u32 slots) and output buffer
+        let tree_size =
+            self.config.max_merge_ways * (std::mem::size_of::<i32>() + std::mem::size_of::<u32>());
         let output_size = input_size * std::mem::size_of::<i32>();
-        heap_size + output_size
+        tree_size + output_size
     }
 
     fn supports_parallel(&self) -> bool {
@@ -872,5 +1070,39 @@ mod plan_v2_tail_multiway {
         });
         let merged_10 = hier.merge(make_sources(10)).unwrap();
         assert_stable(&merged_10, 10);
+
+        // Non-power-of-2 and large source counts with SliceSource (T310-R5 loser tree)
+        for num_sources in [1usize, 2, 3, 4, 5, 7, 8, 9, 16, 17, 33, 64] {
+            let owned: Vec<Vec<Keyed>> = (0..num_sources)
+                .map(|src| {
+                    vec![
+                        Keyed {
+                            key: 1,
+                            source: src,
+                            seq: 0,
+                        },
+                        Keyed {
+                            key: 1,
+                            source: src,
+                            seq: 1,
+                        },
+                        Keyed {
+                            key: 2,
+                            source: src,
+                            seq: 2,
+                        },
+                        Keyed {
+                            key: 5,
+                            source: src,
+                            seq: 3,
+                        },
+                    ]
+                })
+                .collect();
+            let slice_srcs: Vec<SliceSource<'_, Keyed>> =
+                owned.iter().map(|v| SliceSource::new(v)).collect();
+            let merged = merger.merge(slice_srcs).unwrap();
+            assert_stable(&merged, num_sources);
+        }
     }
 }
