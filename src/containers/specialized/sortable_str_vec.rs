@@ -527,11 +527,12 @@ impl SortableStrVec {
             return Ok(());
         }
 
+        const BAD_SPLIT_BUDGET: u8 = 3;
         let mut keys: Vec<(u64, usize)> = (0..n).map(|idx| (0u64, idx)).collect();
-        let mut stack: Vec<(usize, usize, usize, bool)> = Vec::new();
-        let mut current = Some((0usize, n, 0usize, false));
+        let mut stack: Vec<(usize, usize, usize, u8, u8)> = Vec::new();
+        let mut current = Some((0usize, n, 0usize, 0u8, BAD_SPLIT_BUDGET));
 
-        while let Some((lo, hi, depth, prefer_partition)) = current.take().or_else(|| stack.pop()) {
+        while let Some((lo, hi, depth, streak, bad)) = current.take().or_else(|| stack.pop()) {
             let Some(run) = keys.get_mut(lo..hi) else {
                 continue;
             };
@@ -554,28 +555,49 @@ impl SortableStrVec {
             // and a doubling window bounds scan work to O(prefix skipped).
             let base = Self::run_common_prefix(arena, entries, run, depth);
 
-            // If the prior pass failed to split a dominant bucket and the
-            // run-local LCP did not jump forward by at least a full 8-byte
-            // word, break the degeneracy (deep dir ladders, NUL chains,
-            // heavy duplicates with outliers) via 3-way pivot partitioning.
-            if prefer_partition && base < depth + 8 && run_len >= 16 {
+            // Reset the dominant-bucket streak whenever run-local LCP advances
+            // by at least a full 8-byte word. Enter the 3-way partition fallback
+            // only after at least two consecutive dominant passes that also show
+            // a dominant colliding key at `base` (with an unconditional backstop
+            // at streak >= 4 so stray placement cannot dodge sampling). Once
+            // `BAD_SPLIT_BUDGET` skewed partitions (>= 7/8 on one side) occur on
+            // a root-to-leaf path, hand the run to `slice::sort_unstable_by`
+            // (guaranteed O(n log n) worst case) so adversarial inputs cannot
+            // become quadratic.
+            let effective_streak = if base >= depth + 8 { 0 } else { streak };
+            if run_len >= 16
+                && (effective_streak >= 4
+                    || (effective_streak >= 2
+                        && Self::has_dominant_next_word(arena, entries, run, base)))
+            {
+                if bad == 0 {
+                    run.sort_unstable_by(|a, b| {
+                        Self::cmp_entries_from(arena, entries, a.1, b.1, base)
+                    });
+                    continue;
+                }
                 let (lt_end, gt_start) = Self::partition_three_way(arena, entries, run, base);
                 let left_len = lt_end;
                 let right_len = run_len - gt_start;
+                let next_bad = if left_len.max(right_len) >= run_len - run_len / 8 {
+                    bad - 1
+                } else {
+                    bad
+                };
                 // Push larger partition first so stack depth stays O(log n).
                 if left_len >= right_len {
                     if left_len > 1 {
-                        stack.push((lo, lo + lt_end, base, true));
+                        stack.push((lo, lo + lt_end, base, 2, next_bad));
                     }
                     if right_len > 1 {
-                        stack.push((lo + gt_start, hi, base, true));
+                        stack.push((lo + gt_start, hi, base, 2, next_bad));
                     }
                 } else {
                     if right_len > 1 {
-                        stack.push((lo + gt_start, hi, base, true));
+                        stack.push((lo + gt_start, hi, base, 2, next_bad));
                     }
                     if left_len > 1 {
-                        stack.push((lo, lo + lt_end, base, true));
+                        stack.push((lo, lo + lt_end, base, 2, next_bad));
                     }
                 }
                 continue;
@@ -640,7 +662,12 @@ impl SortableStrVec {
                     if long_len > 1 {
                         let dominant = long_len >= 16
                             && long_len.saturating_mul(4) >= run_len.saturating_mul(3);
-                        stack.push((lo + i + short_end, lo + j, next_depth, dominant));
+                        let next_streak = if dominant {
+                            effective_streak.saturating_add(1)
+                        } else {
+                            0
+                        };
+                        stack.push((lo + i + short_end, lo + j, next_depth, next_streak, bad));
                     }
                 }
                 i = j;
@@ -873,6 +900,42 @@ impl SortableStrVec {
             window = window.saturating_mul(2);
         }
         depth + agreed
+    }
+
+    #[inline]
+    fn has_dominant_next_word(
+        arena: &[u8],
+        entries: &[CompactEntry],
+        run: &[(u64, usize)],
+        base: usize,
+    ) -> bool {
+        let len = run.len();
+        if len < 16 {
+            return false;
+        }
+        let step = len / 9;
+        let half = step / 2;
+        let mut keys = [0u64; 9];
+        for (k, slot) in keys.iter_mut().enumerate() {
+            let pos = (k * step + half).min(len - 1);
+            let idx = run.get(pos).map_or(0, |&(_, idx)| idx);
+            *slot = Self::load_prefix_key(arena, entries, idx, base);
+        }
+        // Boyer-Moore majority vote over 9 samples; >= 6/9 indicates a
+        // colliding next-word bucket rather than distinct tails.
+        let mut cand = 0u64;
+        let mut votes = 0usize;
+        for &k in &keys {
+            if votes == 0 {
+                cand = k;
+                votes = 1;
+            } else if k == cand {
+                votes += 1;
+            } else {
+                votes -= 1;
+            }
+        }
+        keys.iter().filter(|&&k| k == cand).count() >= 6
     }
 
     #[inline]
@@ -1751,5 +1814,153 @@ mod tests {
         check_case("ladder_256_nearsorted", &ladder);
         ladder.reverse();
         check_case("ladder_256_reversed", &ladder);
+    }
+
+    #[test]
+    fn test_t310_r6_fallback_guard_and_adversarial_inputs() {
+        // Lazy adversary mirroring `median3_pos` and `partition_three_way` so
+        // every pivot turns out small, exercising the bad-split fallback guard.
+        fn killer_values(n: usize) -> Vec<u32> {
+            struct Adv {
+                val: Vec<u32>,
+                gas: u32,
+                nsolid: u32,
+                candidate: usize,
+            }
+            impl Adv {
+                fn cmp(&mut self, x: usize, y: usize) -> Ordering {
+                    if x == y {
+                        return Ordering::Equal;
+                    }
+                    if self.val[x] == self.gas && self.val[y] == self.gas {
+                        let f = if x == self.candidate { x } else { y };
+                        self.val[f] = self.nsolid;
+                        self.nsolid += 1;
+                    }
+                    if self.val[x] == self.gas {
+                        self.candidate = x;
+                    } else if self.val[y] == self.gas {
+                        self.candidate = y;
+                    }
+                    self.val[x].cmp(&self.val[y])
+                }
+            }
+            fn med3(adv: &mut Adv, r: &[usize], a: usize, b: usize, c: usize) -> usize {
+                let ab = adv.cmp(r[a], r[b]) == Ordering::Greater;
+                let bc = adv.cmp(r[b], r[c]) == Ordering::Greater;
+                if ab == bc {
+                    b
+                } else {
+                    let ac = adv.cmp(r[a], r[c]) == Ordering::Greater;
+                    if ab != ac { a } else { c }
+                }
+            }
+            let mut adv = Adv {
+                val: vec![n as u32; n],
+                gas: n as u32,
+                nsolid: 0,
+                candidate: 0,
+            };
+            let mut run: Vec<usize> = (0..n).collect();
+            let mut stack = vec![(0usize, n)];
+            while let Some((lo, hi)) = stack.pop() {
+                let len = hi - lo;
+                if len < 16 {
+                    continue;
+                }
+                let r = &mut run[lo..hi];
+                let mid = len / 2;
+                let pivot_pos = if len >= 128 {
+                    let step = len / 8;
+                    let m1 = med3(&mut adv, r, 0, step, step * 2);
+                    let m2 = med3(&mut adv, r, mid - step, mid, mid + step);
+                    let m3 = med3(&mut adv, r, len - 1 - step * 2, len - 1 - step, len - 1);
+                    med3(&mut adv, r, m1, m2, m3)
+                } else {
+                    med3(&mut adv, r, 0, mid, len - 1)
+                };
+                let pivot = r[pivot_pos];
+                let (mut lt, mut i, mut gt) = (0usize, 0usize, len);
+                while i < gt {
+                    match adv.cmp(r[i], pivot) {
+                        Ordering::Less => {
+                            r.swap(lt, i);
+                            lt += 1;
+                            i += 1;
+                        }
+                        Ordering::Greater => {
+                            gt -= 1;
+                            r.swap(i, gt);
+                        }
+                        Ordering::Equal => i += 1,
+                    }
+                }
+                let (left_len, right_len) = (lt, len - gt);
+                if left_len >= right_len {
+                    if left_len > 1 {
+                        stack.push((lo, lo + lt));
+                    }
+                    if right_len > 1 {
+                        stack.push((lo + gt, hi));
+                    }
+                } else {
+                    if right_len > 1 {
+                        stack.push((lo + gt, hi));
+                    }
+                    if left_len > 1 {
+                        stack.push((lo, lo + lt));
+                    }
+                }
+            }
+            let (gas, mut next) = (adv.gas, adv.nsolid);
+            for v in &mut adv.val {
+                if *v == gas {
+                    *v = next;
+                    next += 1;
+                }
+            }
+            adv.val
+        }
+
+        let vals = killer_values(256);
+        // 1, 2, 3, and 4 successive 8-byte strays before adversarial tails.
+        let mut c1: Vec<String> = vals.iter().map(|x| format!("pppppppp{x:08}")).collect();
+        c1.push("q".to_string());
+
+        let mut c2: Vec<String> = vals
+            .iter()
+            .map(|x| format!("pppppppprrrrrrrr{x:08}"))
+            .collect();
+        c2.push("pppppppps".to_string());
+        c2.push("q".to_string());
+
+        let mut c3: Vec<String> = vals
+            .iter()
+            .map(|x| format!("pppppppprrrrrrrrssssssss{x:08}"))
+            .collect();
+        c3.push("pppppppprrrrrrrrt".to_string());
+        c3.push("pppppppps".to_string());
+        c3.push("q".to_string());
+
+        let mut c4: Vec<String> = vals
+            .iter()
+            .map(|x| format!("pppppppprrrrrrrrsssssssstttttttt{x:08}"))
+            .collect();
+        c4.push("pppppppprrrrrrrrssssssssu".to_string());
+        c4.push("pppppppprrrrrrrrt".to_string());
+        c4.push("pppppppps".to_string());
+        c4.push("q".to_string());
+
+        for (label, input) in [("c1", &c1), ("c2", &c2), ("c3", &c3), ("c4", &c4)] {
+            let mut v = SortableStrVec::new();
+            for s in input {
+                v.push_str(s).unwrap();
+            }
+            v.sort().unwrap();
+            let mut expected = input.clone();
+            expected.sort();
+            let actual: Vec<String> = v.iter_sorted().map(str::to_string).collect();
+            assert_eq!(actual, expected, "mismatch on {label}");
+        }
     }
 }
