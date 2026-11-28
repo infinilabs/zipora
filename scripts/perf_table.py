@@ -397,6 +397,7 @@ def generate_perf_section(
     lf_4t = core_map["memory_pools/lockfree_pool/alloc_free_4t"]
     sa_con = core_map["suffix_array/construct"]
     sa_qry = core_map["suffix_array/search_query"]
+    sa_bpb = comp["space_metrics"]["suffix_array/zipora_bytes_per_byte"]
     rank9_r1 = core_map["rank_select/rank9/rank1"]
     rank9_ovh = core["space_metrics"]["rank_select/rank9_overhead_pct"]
 
@@ -408,7 +409,7 @@ def generate_perf_section(
             f"- **BM25 & Fieldnorm Scoring**: `Bm25BatchScorer` AVX2 batch `{bm25_avx2['min_ns_per_op']:.4f} ns/doc`, `FieldnormEncoder::build_score_table` `{fieldnorm_tbl['min_ns_per_op']:.4f} ns/cell` (`{E6_FIELDNORM_BYTES_PER_DOC}` fieldnorms).",
             f"- **Memory Pools**: `LockFreeMemoryPool` 64B alloc+free `{lf_1t['min_ns_per_op']:.3f} ns/op` (1T) / `{lf_4t['min_ns_per_op']:.3f} ns/op` (4T).",
             f"- **Rank9 (`1 Gbit`)**: `Rank9::rank1` `{rank9_r1['min_ns_per_op']:.2f} ns/op` at `{rank9_ovh:.2f}%` space overhead.",
-            f"- **Suffix Array (`10M` bytes, SA-IS)**: construction `{sa_con['min_ns_per_op']:.2f} ns/byte` (`9.05 B/byte`), `search_range` query `{sa_qry['min_ns_per_op']:.2f} ns/op`.",
+            f"- **Suffix Array (`10M` bytes, SA-IS)**: construction `{sa_con['min_ns_per_op']:.2f} ns/byte` (`{sa_bpb:.2f} B/byte`), `search_range` query `{sa_qry['min_ns_per_op']:.2f} ns/op`.",
             END_MARKER,
         ]
     )

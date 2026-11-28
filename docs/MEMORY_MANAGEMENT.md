@@ -206,7 +206,7 @@ let _ = std::fs::remove_file(&path);
 
 | Pool Type | Thread Safety | Overhead | Best Use Case |
 |-----------|---------------|----------|---------------|
-| **SecureMemoryPool** | Mutex-based | Moderate | Security-critical applications |
+| **SecureMemoryPool** | Per-chunk atomic + TLS cache | Moderate | Security-critical applications |
 | **LockFreeMemoryPool** | Lock-free CAS | Minimal | High-contention multi-threaded |
 | **ThreadLocalMemoryPool** | Thread-local | Zero contention | Thread-bound allocations |
 | **FixedCapacityMemoryPool** | Configurable | Minimal | Real-time systems |

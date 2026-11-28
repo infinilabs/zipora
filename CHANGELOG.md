@@ -5,6 +5,91 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.1.0] - 2026-11-28
+
+### Format and API Compatibility
+- **Wire formats**: No wire-format or on-disk format changes since `v5.0.2`. All golden format tests (`tests/format_spec_golden_tests.rs`, 22/22) and serialized representations (`EliasFano`, `PartitionedEliasFano`, `OptimalPartitionedEliasFano`, `ClusteredEliasFano`, `FseEncoder`/`FseDecoder`, `HuffmanEncoder`/`HuffmanDecoder`, `Rans64*`, `ZoSortedStrVec` ZOSV v1, `GroupVarint`, `DataInput`/`DataOutput`) remain byte-for-byte compatible.
+- **Public API changes since `v5.0.2`**:
+  - Added `SuffixArray::as_u32_slice(&self) -> &[u32]`.
+  - Deprecated `SuffixArray::as_slice(&self) -> &[usize]` (`#[deprecated(since = "5.1.0")]`; see Behavior Changes and Resource Notes).
+  - Added defaulted trait method `DataInput::borrow_bytes(&mut self, len: usize) -> Result<Option<&[u8]>>` (implemented on `SliceDataInput`, `MmapDataInput`, and `MemoryMappedInput` for `StandardMmap` / `HugepageMmap`).
+  - Added defaulted trait method `SerializableType::deserialize_vec<I: DataInput>(input: &mut I, len: usize, out: &mut Vec<Self>) -> Result<bool>` (symmetric with `SerializableType::serialize_slice`).
+  - Implemented `DataInput::{remaining_bytes, position, has_remaining}` on `MemoryMappedInput`.
+
+### Performance
+Measured on reference host `bindiego` (`AMD EPYC 7B13`, `PR_SET_THP_DISABLE = 1`, `BENCH_RUSTFLAGS`) comparing the quiet-host `544b1ab` baselines against the Task 3.0 `9fe2ea4` (`a0693e8`) baselines (E3 standing improved from **`67/197`** to **`79/197 LEADING`**, with **`118/197`** primary faster/tied):
+
+- **Task 3.1 — `SuffixArray` (`ea2da2c`)**: Stored suffix entries as `u32` (halving SA memory from `9.05 -> 5.05 B/byte`, `-44.19%`) and replaced two-pass search with one-pass LCP-carried `equal_range` + 8-byte comparisons and software prefetch.
+  - `suffix_array/search_query`: `1732.11 -> 1015.58 ns/op` (`-41.37%` competitor) / `1621.91 -> 1240.29 ns/op` (`-23.53%` core); `suffix_array/construct` moved `91.00 -> 80.66 ns/byte` (`-11.36%` competitor) / `87.76 -> 78.79 ns/byte` (`-10.22%` core; flat within noise in 10-round interleaved A/B). Flips `suffix_array` from `0/8` to `5/8` `LEADING`.
+- **Task 3.2 — `ZiporaHashMap` (`52d3559`, `0cb99eb`, `13867ea`)**: Replaced eager `CacheOptimizedAllocator` with lazy `OnceLock`, removed unused fields (`776 -> 480 B` struct), fused SwissTable SSE2 match/availability group probing, moved grow/slow paths cold, and kept non-grow `SmallInline` / tombstone inserts hot.
+  - Improved: `hash_maps/zipora_hash_map/insert_u64` `47.40 -> 25.57 ns/op` (`-46.05%` competitor, reaching parity with `hashbrown+ahash` `24.51 ns/op`) / `69.41 -> 35.65 ns/op` (`-48.64%` core); `insert_str16` `56.76 -> 46.04 ns/op` (`-18.88%` competitor, flipping `LEADING` vs `std`) / `77.76 -> 53.16 ns/op` (`-31.63%` core); `get_u64` `77.79 -> 64.42 ns/op` (`-17.19%` competitor) / `78.32 -> 73.79 ns/op` (`-5.77%` core; side-by-side `a0693e8` vs `544b1ab` `-4.61%` core / `-10.28%` competitor min); `get_str16` `110.72 -> 73.56 ns/op` (`-33.56%` competitor) / `129.48 -> 114.47 ns/op` (`-11.59%` core); `SmallInline` insert `-23..-44%` in micro A/B.
+  - Still trailing `hashbrown+ahash` (known, owner-accepted): `insert_str16` (`46.04` vs `32.28 ns/op`, `+43..51%`) and `get_u64` (`64.42` vs `52.09 ns/op`, `+8..36%`).
+- **Task 3.3 — `SecureMemoryPool` (`a80381e`, `a225757`)**: Replaced global `RwLock<HashMap>` with per-chunk atomic state (40-bit generation sequence) and thread-local free cache.
+  - `memory_pools/secure_pool/alloc_free_1t`: `117.33 -> 46.32 ns/op` (`-60.52%` competitor) / `131.72 -> 54.18 ns/op` (`-58.87%` core).
+  - `memory_pools/secure_pool/alloc_free_4t`: `116.43 -> 46.64 ns/op` (`-59.94%` competitor) / `132.42 -> 54.40 ns/op` (`-58.92%` core).
+  - `memory_pools/secure_bytes_per_256b_slot`: `402.19 -> 336.06 B/slot` (`-16.44%`).
+- **Task 3.4 — `EliasFano` / `OptimalPartitionedEliasFano` (`b41c2c3`, `9f3d098`)**: Inlined `EliasFano::get`/select, added an in-memory 256-entry `index_hints` table on OPEF (skipped for `<= 8` chunks, rebuilt on deserialize), and inlined `OpefCursor::advance_to_index`.
+  - `opef_cursor_advance_to_index`: uniform `45.85 -> 29.74 ns/op` (`-35.13%` comp) / `46.91 -> 29.46 ns/op` (`-37.19%` core); zipf_clustered `45.48 -> 25.20 ns/op` (`-44.60%` comp) / `45.67 -> 25.38 ns/op` (`-44.42%` core); dense `41.36 -> 24.59 ns/op` (`-40.56%` comp) / `41.52 -> 24.07 ns/op` (`-42.02%` core).
+  - `elias_fano/zipf_clustered/opef_next_geq`: `26.25 -> 21.00 ns/op` (`-20.01%` comp) / `26.90 -> 21.24 ns/op` (`-21.04%` core).
+  - `elias_fano/{uniform,zipf_clustered,dense}/ef_select`: `18.00 -> 16.07` (`-10.73%`), `19.46 -> 17.70` (`-9.07%`), `14.11 -> 11.76 ns/op` (`-16.66%` comp); `elias_fano/dense/ef_next_geq`: `14.75 -> 13.53 ns/op` (`-8.32%` core). Flips 4 `elias_fano` rows to `LEADING`.
+- **Task 3.5 — Entropy Coding (`9aeb680`, `f507247`)**: 5-way branchless 64-bit refills and lazily initialized 2-symbol `OnceLock` LUT (`output_length >= 2048` on reuse or `>= 16384` one-shot) in `HuffmanDecoder`; in-place reused encoder-only `FseTable`, lazy `OnceLock` `EntropyStats`, compile-time reciprocal LUT (`freq <= 512`), and 8-lane histogram (`>= 2 KiB`) in `FseEncoder`.
+  - `entropy/huffman_o0/decode_64kib`: `3.5397 -> 1.9168 ns/byte` (`-45.85%` comp) / `3.4970 -> 2.0163 ns/byte` (`-42.34%` core).
+  - `entropy/fse/encode_64kib`: `3.9360 -> 3.7129 ns/byte` (`-5.67%` comp) / `3.9056 -> 3.7090 ns/byte` (`-5.03%` core).
+- **Task 3.6 — `GroupVarint` Decode (`aa4e243`)**: Added `#[target_feature(enable = "ssse3,popcnt")]` decode kernels computing group byte lengths via hardware `POPCNT` (`5 + popcnt(ctrl) + popcnt(ctrl & 0xAA)`), keeping the `LENGTH_TABLE` fallback when `popcnt` is unavailable.
+  - `int_codecs/group_varint/decode_deltas`: `0.7950 -> 0.6706 ns/int` (`-15.65%` comp) / `0.7951 -> 0.6716 ns/int` (`-15.53%` core).
+- **Task 3.7 — `Bm25BatchScorer::batch_score_with_prefetch` (`07560d9`, `d74098a`)**: Added direct SSE2/AVX2/AVX-512 SIMD scoring kernels packing checked scalar fieldnorm lookups without microcoded `vpgather*`, plus inline `n == 1` fast path and width-aware AVX2/AVX-512 routing.
+  - `search_and_scoring/bm25_batch_score_with_prefetch`: `1.0928 -> 0.4872 ns/doc` (`-55.42%` comp) / `1.0944 -> 0.4862 ns/doc` (`-55.57%` core).
+  - `e2e_search`: `zipora_bmw/1_term_queries` `5984.92 -> 5329.66 ns/q` (`-10.95%`), `2_term_queries` `35704.74 -> 33470.15 ns/q` (`-6.26%`), `3_term_queries` `57077.29 -> 54147.82 ns/q` (`-5.13%`), `zipora_qps_top10` `19,531.79 -> 20,467.00 QPS` (`+4.79%`, `1.69x` vs `tantivy`, `recall@10 = 1.0`).
+- **Task 3.8 — `CsppTrie` & `ConcurrentCsppTrie` (`beb46c2`, `16ac388`)**: Added baseline SSE2 16-byte `label_search16`, eliminated duplicate child searches and eager stack zeroing in `CsppTrie::insert`, and added inline SIMD `bytes_eq_short` zpath comparison.
+  - `tries/cspp/url_paths/{build,lookup}`: `170.91 -> 95.79 ns/key` (`-43.95%` comp) / `172.32 -> 93.06 ns/key` (`-46.00%` core); lookup `474.59 -> 291.20 ns/op` (`-38.64%` comp) / `574.54 -> 437.23 ns/op` (`-23.90%` core).
+  - `tries/cspp/random_16b/{build,lookup}`: `101.36 -> 81.46 ns/key` (`-19.63%` comp) / `101.33 -> 80.35 ns/key` (`-20.71%` core); lookup `356.94 ns/op` (comp) / `477.19 -> 399.78 ns/op` (`-16.22%` core).
+  - `tries/cspp/shared_prefix/{build,lookup}`: `162.87 -> 83.94 ns/key` (`-48.46%` comp) / `162.31 -> 79.16 ns/key` (`-51.23%` core); lookup `254.19 -> 170.32 ns/op` (`-33.00%` comp) / `411.10 -> 325.44 ns/op` (`-20.84%` core). Flips `url_paths/build` and `shared_prefix/build` vs `qp_trie` to `LEADING`.
+- **Task 3.9 — I/O & Serialization (`6062028`, `6663f6b`)**: Added bulk Pod `Vec<T>` deserialization (`SerializableType::deserialize_vec` + `DataInput::borrow_bytes`, inline small-vector copies, stack-buffered short streaming reads, 64 KiB read-ahead cap for untrusted lengths) and allocation-free `MemoryMappedInput` reads.
+  - Micro A/B (`16ac388 -> 6663f6b`): `Vec<u64>` (1M) deserialize `-72..-77%`, `Vec<Vec<u32>>` deserialize `-69..-71%`, slice Pod vectors of 4+ elements `-13..-90%`, `MemoryMappedInput` reads `-27..-99%`.
+- **Task 3.10 — Containers & Algorithms (`a256390`..`544b1ab`)**:
+  - `SortedUintVec`: replaced `black_box` and BMI2 `pext` with shift-mask (`get` `-23..-56%` in micro A/B).
+  - `FastVec`: sampled adaptive SIMD telemetry at 1/4096 bulk calls (`fill`/`copy_from_slice`/`extend_from_slice` `-74..-99%` on short/medium slices).
+  - `IntVec<T>`: order-preserving sign-bit bias for signed integers (`i32` crossing zero packs ~11.1 bits/elem instead of 32 bits; `intvec_get_i32_random` `-9..-16%`).
+  - `SortableStrVec`: `LazyLock`-cached `SortConfig` (`new` `-96..-99%`), iterative 8-byte prefix-key sorting with ordered-input fast path, bounded LCP scan, tiny `n <= 8` inline sort, and streak/next-word-gated 3-way partition with `BAD_SPLIT_BUDGET = 3` fallback (`sort` `-43..-61%` on random/URLs, `-55..-92%` on ladders/deep dirs/shared prefixes).
+  - `ZoSortedStrVec`: removed dead `boundaries` field and moved `get()`/`iter()` to single-`select1` boundaries (`get` `-5..-61%`, `iter` `-44..-84%`).
+  - `LruMap`: gated `SystemTime::now()` behind `enable_access_tracking` (`get` `-50..-60%`, `put` `-27..-32%` when disabled).
+  - `LoserTree`, `set_operations`, `external_sort`, and `MultiWayMerge`: O(1) `is_empty` (`-47%`) + `take()` instead of `clone()` (`-10..-12%`), register-accumulated `intersection_bit_mask` (`-64..-81%`), reused external-sort serialization buffer without temp-run `sync_all` (`-69..-70%`), and branchless `u32`-slot loser tree in `MultiWayMerge::merge()` (`-15..-39%` unique `k=8..256`, `-65..-91%` on ties/runs).
+
+### Behavior Changes
+- **`MemoryMappedInput` / `Vec<T>::deserialize` error & cursor semantics (`T39-R2`, `6062028`, `6663f6b`)**:
+  - An over-long vector length on `MemoryMappedInput` now returns `ZiporaError::Io` instead of `ZiporaError::OutOfBounds` and leaves the input cursor positioned immediately after the length prefix.
+  - On truncated payloads, cursor position after a failed `Vec<T>::deserialize` on `SliceDataInput` or third-party `DataInput` implementations may differ from earlier element-by-element reads due to bulk / bounded chunked read-ahead (capped at 64 KiB ahead of input).
+- **Signed `IntVec<T>` packing (`c91eb76`)**: Signed integer types (`i8`/`i16`/`i32`/`i64`) now apply an order-preserving sign-bit bias inside `IntVec` so small negative values pack tightly alongside small positive values (`IntVec` has no serialized wire format; `PackedInt::to_u64` is unchanged).
+- **`ZoSortedStrVec` embedded NUL preservation (`b4a24fb`)**: `ZoSortedStrVec::get` and iterators now slice each entry using `select1(i + 1)` boundaries rather than scanning for a terminating `\0`, so strings containing embedded `\0` bytes are preserved verbatim (ZOSV v1 wire format unchanged).
+- **`MultiWayMerge::merge()` tie stability (`538a076`, `8f2b7d2`, `77056ae`)**: Equal-key ties across input sources are now broken deterministically by ascending source order (`source_id`).
+- **`SuffixArray` storage and `SuffixArrayCompressor` stats (`ea2da2c`)**:
+  - `SuffixArray` stores 32-bit `u32` offsets (`4 B/suffix`). `as_slice()` is deprecated (`#[deprecated(since = "5.1.0")]`) and lazily materializes an `8 B/suffix` `OnceLock<Box<[usize]>>` copy on first call; use `as_u32_slice()` instead.
+  - `SuffixArray::memory_usage()` and `estimate_memory()` now report the `4 B/suffix` layout (`memory_usage()` does not count the lazily materialized `as_slice()` copy).
+  - `SuffixArrayCompressor` (`src/compression/suffix_array.rs`) still computes `original_sa_size` as `raw_suffix_array.len() * size_of::<usize>()` (`8 B/suffix`), so its reported `storage_compression_ratio` remains relative to an 8-byte-per-suffix array.
+- **`SecureMemoryPool` validation, `clear()`, and stats (`a80381e`, `a225757`)**:
+  - `SecureMemoryPool::validate()` now validates pool configuration and the calling thread's free cache rather than scanning all live allocations.
+  - `SecureMemoryPool::clear()` drains the calling thread's free cache and leaves live handles valid.
+  - `dealloc_count` no longer increments on rejected frees; a corrupted chunk discovered on pop is freed rather than leaked; error message text changed while keeping `ZiporaError::InvalidData`.
+- **`SortableStrVec::new()` env caching (`0c2eeb7`)**: `SortConfig` environment variables are read once via `LazyLock`; changes to environment variables after first use are ignored.
+- **`LruMap` timestamps (`861b34c`)**: `SystemTime::now()` queries are now gated behind `enable_access_tracking` (default `true`; disabling it via config avoids per-access syscalls and leaves access timestamps unset).
+
+### Resource Notes
+- `SortableStrVec::sort()` allocates `16` bytes per string of temporary memory (`Vec<(u64, usize)>`) for `n > 8` (`n <= 8` sorts inline with zero allocation); release builds previously sorted the offset array in place.
+- `MultiWayMerge::merge()` pre-reserves its output `Vec` from source `remaining_hint()` values.
+- `OptimalPartitionedEliasFano` adds an in-memory `#[serde(skip)]` 256-entry `index_hints: Box<[u32]>` table (plus 1 trailing sentinel, skipped for `<= 8` chunks) rebuilt on deserialize (`+0.1267 bits/elem` at `100k` elements, counted in `size_bytes()` and `bits_per_element()`, and reflected in `HybridPostingList` where OPEF is selected: `uniform` `8.407 -> 8.534`, `zipf_clustered` `5.421 -> 5.548`, `dense` unchanged at `2.515`; plain `EliasFano` footprint is unchanged).
+- `SuffixArray::as_slice()` lazily allocates `8 B/suffix` (`len * size_of::<usize>()`) on first call (not included in `memory_usage()`).
+
+### Known Slower Cases (Accepted)
+- **`Bm25BatchScorer::batch_score_with_prefetch` tiny batches (`T37-R1`)**: Batches of `n = 2` (`+29% / +32%` default / bench flags), `n = 3` (`+18% / +13%`), mixed `0..3` (`+11% / +65%`), and `--no-default-features` builds at `n = 2..8` (`+10..49%`) are slower than the old scalar loop (`n = 1` is flat and `n >= 4` is `-5..-56%` faster).
+- **Short `Vec<u64>` streaming deserialization under `target-cpu` flags (`T39-R1`)**: Mixed `0..8`-element `Vec<u64>` reads from non-borrowing streams (`+5..9%`) and empty vectors (`+0.3 ns`) under `BENCH_RUSTFLAGS` (faster under default flags; vectors of `4+` elements on slices and all `64+` streams are `-13..-94%` faster).
+- **`MultiWayMerge::merge` short / round-robin / skewed shapes (`T310-R5`)**: Many very short sources (`256 x 8` `+24..45%`, `1,000 x 32` `+9..16%`), perfectly interleaved 8-way round-robin (`+6..9%` default, `+28..29%` bench flags), and single-dominant skewed 8-way under bench flags (`+15..16%`, faster under default flags).
+- **`SortableStrVec` crafted adversarial input & isolated push loop (`T310-R6`)**: A 3-stray adversary hitting `BAD_SPLIT_BUDGET = 3` runs `1.25–1.57x` slower than `6663f6b` while guaranteeing `O(n log n)` scaling (`ipnsort` fallback); isolated fresh-vec `ssv_push_2000` shows glibc malloc-bin sensitivity to the freed 32 KiB sort scratch buffer while combined `ssv_push_sort_2000` is `-44..-51%` faster.
+- **`ZiporaHashMap` gaps vs `hashbrown+ahash` & `T32-R2`**: `ZiporaHashMap` still trails `hashbrown+ahash` on `insert_str16` (`+43..51%`) and `get_u64` (`+8..36%`); `small_inline_fallback_churn_pair` is `+7..8%` under `BENCH_RUSTFLAGS` (`+1%` default).
+
+### Benchmark Methodology, Dependencies, and CI (Task 3.0)
+- **Measurement integrity (`7912274`, `a0693e8`)**: Replaced hardcoded memory-pool and radix-sort space constants with fresh-process `/proc/self/smaps_rollup` + `VmHWM` `--space-probe` measurements (updating the `radix_sort/lsd_u32` vs in-place `rdst` `4.06 B/elem` comparison from `LEADING` to `GAP`), equalized `divsufsort_rust` / `cdivsufsort_c` / `libsais_c` `search_query` harnesses onto identical `sa_equal_range` binary search, and split `CORPUS_TF_BLOCK` / `BMW_BLOCK_SIZE` in `benches/e2e_search_bench.rs`.
+- **Dependencies & CI (`61caf29`, `b0c39bd`, `a0693e8`)**: Refreshed `Cargo.lock` (`rustix 1.1.6` removing the `RUSTSEC-2026-0486` ignore in `deny.toml`, `memchr 2.8.3`, `aho-corasick 1.1.5`, `zstd 0.14.4`, `cbindgen 0.29.4`), fixed `zstd 0.14.4` no-content-size frame test and `cbindgen` banner comparison in `tests/ffi_c_smoke.rs`, and bumped `actions/cache` to `v6` in CI.
+
 ## [5.0.2] - 2026-11-12
 
 ### ⚠️ Data-loss advisory

@@ -21,7 +21,7 @@ BM25 scoring, fuzzing/Miri/TSan validation infrastructure).
 | Scoring | `FieldnormEncoder` (Lucene SmallFloat), `Bm25BatchScorer` (AVX2) | [SEARCH_ENGINE_GUIDE.md](SEARCH_ENGINE_GUIDE.md) |
 | FFI | Optional C API behind the `ffi` feature, panic-safe entry points | [FFI.md](FFI.md) |
 
-## Current state (v5.0.0)
+## Current state (v5.1.0)
 
 - Build, test suite, doctests, and `clippy` (`-D warnings`) pass cleanly (`make sanity`).
 - Every production `unsafe` block carries a `// SAFETY:` or `# Safety` comment (`scripts/unsafe_audit.py`).

@@ -161,7 +161,7 @@ println!("Shard distribution: {:?}", shard_sizes);
 | **UintVector** | Bit-packed integers | Variable bit-width | Compressed integers |
 | **IntVec<T>** | Variable bit-width packing | Delta checkpoints ($O(1)$ access) | Generic bit-packed storage |
 | **FixedLenStrVec** | Arena-based, no per-string alloc | Contiguous fixed-stride | Arena-based fixed strings |
-| **SortableStrVec** | Arena allocation | In-place offset sorting | String collections |
+| **SortableStrVec** | Arena allocation | Prefix-key offset sorting | String collections |
 | **LruMap<K,V>** | Intrusive linked list | O(1) operations | Single-threaded caching |
 | **ConcurrentLruMap<K,V>** | Sharded architecture | Reduced lock contention | Multi-threaded caching |
 
