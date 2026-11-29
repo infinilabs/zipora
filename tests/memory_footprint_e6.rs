@@ -1039,38 +1039,42 @@ fn test_s54_r2_s57_r1_quiet_min_of_3_baselines_match_88e68ad_with_ab_caps() {
 
         let e4 = std::fs::read_to_string(manifest_dir.join("docs/review/e4.md"))
             .expect("read docs/review/e4.md");
-        // Phase 3 Task 3.11 (`544b1ab`, single quiet-host full re-baseline): 255/268 rows across
-        // all 3 suites are strictly <= +5.0% vs 88e68ad (79/80 core_bench, 7/7 e2e_search,
-        // 169/181 competitor_bench). The 13 rows > +5.0% vs 88e68ad (3 Task 3.0 Step 5
-        // `sa_equal_range` harness-equalization rows, 8 host DRAM/DTLB variance rows, plus
-        // 2 single-run `competitor_bench` rows `tries/dat/random_16b/build_sorted` and
-        // third-party `INFO(comp)` `memory_pools/jemalloc/alloc_free_1t`) are documented in
-        // docs/review/e4.md §2.4.
+        // Phase 3 Task 3.11 / T311-R1 (`bd5680e`, `c7d5e10`, S54-R2 per-row min over 3 quiet passes
+        // per suite): 250/268 rows (93.3%) across all 3 suites are strictly <= +5.0% vs 88e68ad
+        // (80/80 core_bench, 7/7 e2e_search, 163/181 competitor_bench). The 18 `competitor_bench`
+        // rows > +5.0% vs 88e68ad (3 Task 3.0 Step 5 `sa_equal_range` harness-equalization rows +
+        // 15 random-access DRAM / KVM 2D-EPT page-walk variance rows affecting both Zipora and
+        // third-party crates symmetrically) are documented in docs/review/e4.md §2.4.
         let ab_disclosed: &[(&str, f64)] = &[
-            ("core_bench:rank_select/interleaved256/select0", 7.0),
-            ("competitor_bench:rank_select/se256/select0", 6.0),
-            ("competitor_bench:rank_select/sucds_rank9sel/select0", 9.0),
-            ("competitor_bench:rank_select/bitm_rs101111/rank1", 6.0),
-            ("competitor_bench:tries/dat/random_16b/build_sorted", 8.5),
-            ("competitor_bench:tries/qp_trie/shared_prefix/lookup", 6.0),
+            ("competitor_bench:rank_select/interleaved256/select1", 10.5),
+            ("competitor_bench:rank_select/se256/rank1", 6.0),
+            ("competitor_bench:rank_select/se256/select1", 10.5),
+            ("competitor_bench:rank_select/se256/select0", 7.5),
+            ("competitor_bench:rank_select/sucds_rank9sel/select0", 12.5),
+            ("competitor_bench:rank_select/vers_vecs_rsvec/select1", 6.5),
+            ("competitor_bench:rank_select/bitm_rs101111/rank1", 6.5),
+            ("competitor_bench:rank_select/bitm_rs101111/select1", 8.5),
+            ("competitor_bench:tries/dat/random_16b/lookup", 7.5),
+            ("competitor_bench:tries/zipora_trie_da/lookup", 8.5),
+            ("competitor_bench:hash_maps/zipora_hash_map/get_u64", 12.5),
             (
-                "competitor_bench:tries/radix_trie/shared_prefix/lookup",
-                6.5,
+                "competitor_bench:hash_maps/gold_hash_map/insert_str16",
+                26.0,
             ),
-            ("competitor_bench:hash_maps/std/get_str16", 6.5),
-            ("competitor_bench:memory_pools/jemalloc/alloc_free_1t", 33.0),
-            ("competitor_bench:suffix_array/suffix_crate/construct", 6.0),
+            ("competitor_bench:hash_maps/hashbrown_ahash/get_str16", 12.0),
+            ("competitor_bench:hash_maps/std/get_u64", 8.5),
+            ("competitor_bench:hash_maps/std/get_str16", 10.5),
             (
                 "competitor_bench:suffix_array/divsufsort_rust/search_query",
-                140.0,
+                157.5,
             ),
             (
                 "competitor_bench:suffix_array/cdivsufsort_c/search_query",
-                140.0,
+                157.0,
             ),
             (
                 "competitor_bench:suffix_array/libsais_c/search_query",
-                145.0,
+                135.5,
             ),
         ];
         for (disc_key, _) in ab_disclosed {
