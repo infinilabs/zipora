@@ -348,7 +348,16 @@ impl<'a> Bm25BatchScorer<'a> {
 
     /// Cached x86_64 SIMD capability bits for `batch_score_with_prefetch`:
     /// `0` = uninitialized, bit 0 = AVX2, bit 1 = AVX-512F, bit 7 = initialized sentinel.
-    #[cfg(all(target_arch = "x86_64", any(feature = "simd", feature = "avx512")))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(feature = "simd", feature = "avx512"),
+        not(all(
+            feature = "simd",
+            target_feature = "avx2",
+            not(miri),
+            not(feature = "avx512")
+        ))
+    ))]
     #[inline]
     fn prefetch_simd_caps_cached() -> &'static std::sync::atomic::AtomicU8 {
         static CAPS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -361,7 +370,16 @@ impl<'a> Bm25BatchScorer<'a> {
     /// Caller must ensure all pointers are non-null, properly aligned, and valid for
     /// `fieldnorm_len = (packed_lens >> 32)` (`fieldnorm_ptr`) and `n = (packed_lens as u32)`
     /// (`doc_ids_ptr`, `tfs_ptr`, `scores_ptr`) elements.
-    #[cfg(all(target_arch = "x86_64", any(feature = "simd", feature = "avx512")))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(feature = "simd", feature = "avx512"),
+        not(all(
+            feature = "simd",
+            target_feature = "avx2",
+            not(miri),
+            not(feature = "avx512")
+        ))
+    ))]
     #[inline(never)]
     #[cold]
     unsafe fn batch_score_with_prefetch_init_and_dispatch(
@@ -582,65 +600,74 @@ impl<'a> Bm25BatchScorer<'a> {
                 }
             }
 
-            let caps = Self::prefetch_simd_caps_cached().load(std::sync::atomic::Ordering::Relaxed);
-            if caps == 0 {
-                // SAFETY: Caller invariants forwarded unchanged.
-                unsafe {
-                    self.batch_score_with_prefetch_init_and_dispatch(
-                        fieldnorm_ptr,
-                        doc_ids_ptr,
-                        tfs_ptr,
-                        scores_ptr,
-                        packed_lens,
-                    );
-                }
-                return;
-            }
-
-            #[cfg(feature = "avx512")]
-            if n >= 16 && (caps & 2) != 0 {
-                // SAFETY: AVX-512F support verified by runtime feature check; caller validated lengths.
-                unsafe {
-                    self.batch_score_with_prefetch_avx512_raw(
-                        fieldnorm_ptr,
-                        doc_ids_ptr,
-                        tfs_ptr,
-                        scores_ptr,
-                        packed_lens,
-                    );
-                }
-                return;
-            }
-
-            #[cfg(feature = "simd")]
-            if (caps & 1) != 0 {
-                // SAFETY: AVX2 support verified by runtime feature check; caller validated lengths.
-                unsafe {
-                    self.batch_score_with_prefetch_avx2_raw(
-                        fieldnorm_ptr,
-                        doc_ids_ptr,
-                        tfs_ptr,
-                        scores_ptr,
-                        packed_lens,
-                    );
-                }
-                return;
-            }
-
-            #[cfg(feature = "simd")]
+            #[cfg(not(all(
+                feature = "simd",
+                target_feature = "avx2",
+                not(miri),
+                not(feature = "avx512")
+            )))]
             {
-                // Non-AVX2 x86_64 fallback: SSE2 4-wide is always available.
-                // SAFETY: SSE2 is guaranteed on all x86_64 targets; caller validated lengths.
-                unsafe {
-                    self.batch_score_with_prefetch_sse2_raw(
-                        fieldnorm_ptr,
-                        doc_ids_ptr,
-                        tfs_ptr,
-                        scores_ptr,
-                        packed_lens,
-                    );
+                let caps =
+                    Self::prefetch_simd_caps_cached().load(std::sync::atomic::Ordering::Relaxed);
+                if caps == 0 {
+                    // SAFETY: Caller invariants forwarded unchanged.
+                    unsafe {
+                        self.batch_score_with_prefetch_init_and_dispatch(
+                            fieldnorm_ptr,
+                            doc_ids_ptr,
+                            tfs_ptr,
+                            scores_ptr,
+                            packed_lens,
+                        );
+                    }
+                    return;
                 }
-                return;
+
+                #[cfg(feature = "avx512")]
+                if n >= 16 && (caps & 2) != 0 {
+                    // SAFETY: AVX-512F support verified by runtime feature check; caller validated lengths.
+                    unsafe {
+                        self.batch_score_with_prefetch_avx512_raw(
+                            fieldnorm_ptr,
+                            doc_ids_ptr,
+                            tfs_ptr,
+                            scores_ptr,
+                            packed_lens,
+                        );
+                    }
+                    return;
+                }
+
+                #[cfg(feature = "simd")]
+                if (caps & 1) != 0 {
+                    // SAFETY: AVX2 support verified by runtime feature check; caller validated lengths.
+                    unsafe {
+                        self.batch_score_with_prefetch_avx2_raw(
+                            fieldnorm_ptr,
+                            doc_ids_ptr,
+                            tfs_ptr,
+                            scores_ptr,
+                            packed_lens,
+                        );
+                    }
+                    return;
+                }
+
+                #[cfg(feature = "simd")]
+                {
+                    // Non-AVX2 x86_64 fallback: SSE2 4-wide is always available.
+                    // SAFETY: SSE2 is guaranteed on all x86_64 targets; caller validated lengths.
+                    unsafe {
+                        self.batch_score_with_prefetch_sse2_raw(
+                            fieldnorm_ptr,
+                            doc_ids_ptr,
+                            tfs_ptr,
+                            scores_ptr,
+                            packed_lens,
+                        );
+                    }
+                    return;
+                }
             }
         }
 
@@ -711,7 +738,14 @@ impl<'a> Bm25BatchScorer<'a> {
     }
 
     /// Flat 6-register-ABI SSE2 kernel (4 postings per iteration, baseline x86_64).
-    #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        feature = "simd",
+        any(
+            test,
+            not(all(target_feature = "avx2", not(miri), not(feature = "avx512")))
+        )
+    ))]
     #[target_feature(enable = "sse2")]
     #[inline(never)]
     // SAFETY: SSE2 is baseline on x86_64; caller verified non-null aligned pointers for packed lengths.
@@ -1737,8 +1771,11 @@ mod tests {
         let scorer = Bm25BatchScorer::new(&norm_table, idf, k1);
         let norms: Vec<u8> = (0..300u32).map(|i| (i * 53 % 256) as u8).collect();
         let mut scalar_checked = 0usize;
+        #[cfg(feature = "simd")]
         let mut sse2_checked = 0usize;
+        #[cfg(feature = "simd")]
         let mut avx2_checked = 0usize;
+        #[cfg(feature = "avx512")]
         let mut avx512_checked = 0usize;
 
         #[cfg(feature = "simd")]
@@ -1847,7 +1884,11 @@ mod tests {
         if cfg!(target_feature = "avx512f") {
             assert_eq!(avx512_checked, 1256);
         }
-        let _ = (scalar_checked, sse2_checked, avx2_checked, avx512_checked);
+        let _ = scalar_checked;
+        #[cfg(feature = "simd")]
+        let _ = (sse2_checked, avx2_checked);
+        #[cfg(feature = "avx512")]
+        let _ = avx512_checked;
     }
 
     #[test]
@@ -1855,7 +1896,9 @@ mod tests {
     fn test_t37_r1_batch_score_simd_kernels_bit_identical() {
         let (norm_table, idf, k1) = make_test_scorer();
         let scorer = Bm25BatchScorer::new(&norm_table, idf, k1);
+        #[cfg(feature = "simd")]
         let mut avx2_checked = 0usize;
+        #[cfg(feature = "avx512")]
         let mut avx512_checked = 0usize;
 
         #[cfg(feature = "simd")]
@@ -1919,6 +1962,9 @@ mod tests {
         if !cfg!(miri) && std::arch::is_x86_feature_detected!("avx512f") {
             assert_eq!(avx512_checked, 1256);
         }
-        let _ = (avx2_checked, avx512_checked);
+        #[cfg(feature = "simd")]
+        let _ = avx2_checked;
+        #[cfg(feature = "avx512")]
+        let _ = avx512_checked;
     }
 }
