@@ -356,13 +356,20 @@ def compare_benchmarks(
             )
             prov_ok = False
         bin_p = Path(bin_path_val) if bin_path_val else Path()
+        is_legacy_deps_bin = bin_p.parent.name == "deps"
+        is_layout_v2_bin = (
+            bin_p.parent.name == "out"
+            and len(bin_p.parents) >= 4
+            and bin_p.parents[3].name == "build"
+            and is_hex_str(bin_p.parents[1].name.lower(), 8, 64)
+        )
         if (
             not bin_path_val
-            or bin_p.parent.name != "deps"
+            or not (is_legacy_deps_bin or is_layout_v2_bin)
             or not bin_p.name.startswith(f"{suite_bin}-")
         ):
             failures.append(
-                f"{label}.host_metadata: binary_path '{bin_path_val}' is not a valid Cargo deps/{suite_bin}-* binary (S52-R1)"
+                f"{label}.host_metadata: binary_path '{bin_path_val}' is not a valid Cargo deps/{suite_bin}-* or build/<pkg>/<hash>/out/{suite_bin}-* binary (S52-R1)"
             )
             prov_ok = False
 

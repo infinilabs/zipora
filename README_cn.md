@@ -201,9 +201,9 @@ Across all **197** head-to-head comparisons in [`docs/review/e2_e3.md`](docs/rev
 ## 依赖
 
 精简的依赖设计：
-- **核心**：`bytemuck`、`thiserror`、`log`、`ahash`、`rayon`、`libc`、`raw-cpuid`、`crossbeam-epoch`、`thread_local`、`fastrand`、`bitflags`、`base64`
+- **核心**：`bytemuck`、`thiserror`、`log`、`ahash`、`rayon`、`libc`、`raw-cpuid`、`crossbeam-epoch`、`thread_local`、`fastrand`、`bitflags`、`base64`、`memchr`
 - **默认**：`memmap2`（mmap）、`zstd`、`lz4_flex`、`serde`/`serde_json`/`bincode`、`tokio`（async）
-- **可选**：`cbindgen`（ffi）
+- **可选（构建依赖）**：`cbindgen`（ffi）
 - **已移除**：`crossbeam-utils`、`parking_lot`、`uuid`、`num_cpus`、`async-trait`、`futures`、`once_cell`、`pkg-config`（全部替换为标准库或删除）
 
 ## 使用 Zipora 构建搜索引擎

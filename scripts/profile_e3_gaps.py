@@ -270,9 +270,15 @@ def parse_perf_ring_buffer(
 
 
 def find_competitor_bench_binary(baseline_json: Path) -> str:
-    deps = Path("target/release/deps")
+    search_roots = [
+        (Path("target/release/deps"), "competitor_bench-*"),
+        (Path("target/release/build/zipora"), "*/out/competitor_bench-*"),
+    ]
     candidates = [
-        p for p in deps.glob("competitor_bench-*")
+        p
+        for root, pattern in search_roots
+        if root.is_dir()
+        for p in root.glob(pattern)
         if p.is_file() and os.access(p, os.X_OK) and "." not in p.name
     ]
     if candidates:

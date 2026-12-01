@@ -1689,7 +1689,7 @@ mod tests {
             "zzz_outlier".to_string(),
             format!("{long_prefix}b"),
             format!("{long_prefix}a"),
-            format!("{long_prefix}"),
+            long_prefix.to_string(),
             format!("{long_prefix}\0"),
             format!("{long_prefix}\0a"),
             "dup_key_09".to_string(),

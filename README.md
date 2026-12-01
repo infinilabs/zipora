@@ -201,9 +201,9 @@ Across all **197** head-to-head comparisons in [`docs/review/e2_e3.md`](docs/rev
 ## Dependencies
 
 Minimal dependency footprint by design:
-- **Core**: `bytemuck`, `thiserror`, `log`, `ahash`, `rayon`, `libc`, `raw-cpuid`, `crossbeam-epoch`, `thread_local`, `fastrand`, `bitflags`, `base64`
+- **Core**: `bytemuck`, `thiserror`, `log`, `ahash`, `rayon`, `libc`, `raw-cpuid`, `crossbeam-epoch`, `thread_local`, `fastrand`, `bitflags`, `base64`, `memchr`
 - **Default**: `memmap2` (mmap), `zstd`, `lz4_flex`, `serde`/`serde_json`/`bincode`, `tokio` (async)
-- **Optional**: `cbindgen` (ffi)
+- **Optional (build)**: `cbindgen` (ffi)
 - **Removed**: `crossbeam-utils`, `parking_lot`, `uuid`, `num_cpus`, `async-trait`, `futures`, `once_cell`, `pkg-config` (all replaced with std or eliminated)
 
 ## Building a Search Engine with Zipora

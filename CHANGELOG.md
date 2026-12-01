@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [5.1.0] - 2026-11-29
+## [5.1.0] - 2026-12-01
 
 ### Format and API Compatibility
 - **Wire formats**: No wire-format or on-disk format changes since `v5.0.2`. All golden format tests (`tests/format_spec_golden_tests.rs`, 22/22) and serialized representations (`EliasFano`, `PartitionedEliasFano`, `OptimalPartitionedEliasFano`, `ClusteredEliasFano`, `FseEncoder`/`FseDecoder`, `HuffmanEncoder`/`HuffmanDecoder`, `Rans64*`, `ZoSortedStrVec` ZOSV v1, `GroupVarint`, `DataInput`/`DataOutput`) remain byte-for-byte compatible.
@@ -89,7 +89,7 @@ Measured on reference host `bindiego` (`AMD EPYC 7B13`, `PR_SET_THP_DISABLE = 1`
 
 ### Benchmark Methodology, Dependencies, and CI (Task 3.0)
 - **Measurement integrity (`7912274`, `a0693e8`)**: Replaced hardcoded memory-pool and radix-sort space constants with fresh-process `/proc/self/smaps_rollup` + `VmHWM` `--space-probe` measurements (updating the `radix_sort/lsd_u32` vs in-place `rdst` `4.06 B/elem` comparison from `LEADING` to `GAP`), equalized `divsufsort_rust` / `cdivsufsort_c` / `libsais_c` `search_query` harnesses onto identical `sa_equal_range` binary search, and split `CORPUS_TF_BLOCK` / `BMW_BLOCK_SIZE` in `benches/e2e_search_bench.rs`.
-- **Dependencies & CI (`61caf29`, `b0c39bd`, `a0693e8`)**: Refreshed `Cargo.lock` (`rustix 1.1.6` removing the `RUSTSEC-2026-0486` ignore in `deny.toml`, `memchr 2.8.3`, `aho-corasick 1.1.5`, `zstd 0.14.4`, `cbindgen 0.29.4`), fixed `zstd 0.14.4` no-content-size frame test and `cbindgen` banner comparison in `tests/ffi_c_smoke.rs`, and bumped `actions/cache` to `v6` in CI.
+- **Dependencies & CI (`61caf29`, `b0c39bd`, `a0693e8`)**: Refreshed `Cargo.lock` (`rustix 1.1.6` removing the `RUSTSEC-2026-0486` ignore in `deny.toml`, `memchr 2.8.3`, `aho-corasick 1.1.5`, `zstd 0.14.4`, `cbindgen 0.29.4`), fixed `zstd 0.14.4` no-content-size frame test and `cbindgen` banner comparison in `tests/ffi_c_smoke.rs`, bumped `actions/cache` to `v6` in CI, and updated for Rust `1.100.1` (indexed `as_chunks` in BM25 SIMD kernels, removed duplicate unused `[dependencies]` `cbindgen` keeping it in `[build-dependencies]`, and added Cargo `1.100` build-dir layout v2 support in benchmark scripts).
 
 ## [5.0.2] - 2026-11-12
 

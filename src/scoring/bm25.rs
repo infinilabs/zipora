@@ -772,9 +772,11 @@ impl<'a> Bm25BatchScorer<'a> {
         let idf_k1p1_vec = _mm_set1_ps(self.idf_k1p1);
         let zero = _mm_setzero_si128();
         let table = &self.norm_table;
-        let mut base = 0usize;
+        let chunks = doc_ids.as_chunks::<4>().0;
 
-        for ids in doc_ids.chunks_exact(4) {
+        for i in 0..chunks.len() {
+            let ids = &chunks[i];
+            let base = i * 4;
             let n0 = table[fieldnorm_bytes[ids[0] as usize] as usize];
             let n1 = table[fieldnorm_bytes[ids[1] as usize] as usize];
             let n2 = table[fieldnorm_bytes[ids[2] as usize] as usize];
@@ -792,9 +794,9 @@ impl<'a> Bm25BatchScorer<'a> {
                 let result = _mm_div_ps(numer, denom);
                 _mm_storeu_ps(out_ptr.add(base), result);
             }
-            base += 4;
         }
 
+        let base = chunks.len() * 4;
         if base < n {
             // SAFETY: `base < n` and all raw SIMD stores to `out_ptr[0..base]` have completed.
             let scores_tail =
@@ -912,9 +914,11 @@ impl<'a> Bm25BatchScorer<'a> {
         };
         let idf_k1p1_vec = _mm512_set1_ps(self.idf_k1p1);
         let table = &self.norm_table;
-        let mut base = 0usize;
+        let chunks = doc_ids.as_chunks::<16>().0;
 
-        for ids in doc_ids.chunks_exact(16) {
+        for i in 0..chunks.len() {
+            let ids = &chunks[i];
+            let base = i * 16;
             let n0 = table[fieldnorm_bytes[ids[0] as usize] as usize];
             let n1 = table[fieldnorm_bytes[ids[1] as usize] as usize];
             let n2 = table[fieldnorm_bytes[ids[2] as usize] as usize];
@@ -947,10 +951,9 @@ impl<'a> Bm25BatchScorer<'a> {
                 let result = _mm512_div_ps(numer, denom);
                 _mm512_storeu_ps(out_ptr.add(base), result);
             }
-            base += 16;
         }
 
-        let rem_base = base;
+        let rem_base = chunks.len() * 16;
         if rem_base < n {
             let rem = n - rem_base;
             #[cfg(feature = "simd")]
@@ -1039,9 +1042,11 @@ impl<'a> Bm25BatchScorer<'a> {
         };
         let idf_k1p1_vec = _mm256_set1_ps(self.idf_k1p1);
         let table = &self.norm_table;
-        let mut base = 0usize;
+        let chunks = doc_ids.as_chunks::<8>().0;
 
-        for ids in doc_ids.chunks_exact(8) {
+        for i in 0..chunks.len() {
+            let ids = &chunks[i];
+            let base = i * 8;
             let n0 = table[fieldnorm_bytes[ids[0] as usize] as usize];
             let n1 = table[fieldnorm_bytes[ids[1] as usize] as usize];
             let n2 = table[fieldnorm_bytes[ids[2] as usize] as usize];
@@ -1065,10 +1070,9 @@ impl<'a> Bm25BatchScorer<'a> {
                 let result = _mm256_div_ps(numer, denom);
                 _mm256_storeu_ps(out_ptr.add(base), result);
             }
-            base += 8;
         }
 
-        let rem_base = base;
+        let rem_base = chunks.len() * 8;
         if rem_base < n {
             // SAFETY: `rem_base < n` and all raw SIMD stores to `out_ptr[0..rem_base]` have completed.
             let scores_tail =

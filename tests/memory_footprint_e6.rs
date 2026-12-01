@@ -484,8 +484,9 @@ fn test_s51_r2_baseline_per_row_provenance_and_unrestamped_headers() {
             "{suite}: invalid host_metadata.binary_sha256 '{header_sha}'"
         );
         assert!(
-            header_bin_path.contains("/deps/"),
-            "{suite}: host_metadata.binary_path '{header_bin_path}' must point to a Cargo deps binary"
+            header_bin_path.contains("/deps/")
+                || (header_bin_path.contains("/build/") && header_bin_path.contains("/out/")),
+            "{suite}: host_metadata.binary_path '{header_bin_path}' must point to a Cargo deps or build/.../out binary"
         );
 
         let status = Command::new("git")
@@ -895,6 +896,36 @@ fn test_s54_r1_provenance_across_checkouts_dirty_trees_and_retries_not_disabled(
         "S54-R1: competitor_bench from another checkout directory must pass provenance gate:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&ok_out.stdout),
         String::from_utf8_lossy(&ok_out.stderr),
+    );
+
+    // Cargo 1.100+ build-dir layout v2 (`target/release/build/<pkg>/<hash>/out/<suite>-<hash>`)
+    // must also pass the provenance gate.
+    let fake_v2_dir = std::env::temp_dir().join(format!(
+        "zipora_s54_r1_clone_{pid}/target/release/build/zipora/0123456789abcdef/out"
+    ));
+    std::fs::create_dir_all(&fake_v2_dir).expect("create fake layout v2 dir");
+    let fake_v2_bin = fake_v2_dir.join("competitor_bench-0123456789abcdef");
+    std::fs::write(&fake_v2_bin, fake_comp_script).expect("write fake_v2_bin");
+    std::fs::set_permissions(&fake_v2_bin, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake_v2_bin");
+    let mut v2_curr = cross_checkout_curr.clone();
+    v2_curr["host_metadata"]["binary_path"] =
+        serde_json::Value::String(fake_v2_bin.to_string_lossy().into_owned());
+    std::fs::write(&tmp_curr, serde_json::to_string(&v2_curr).unwrap()).unwrap();
+    let v2_out = Command::new("python3")
+        .arg(manifest_dir.join("scripts/bench_compare.py"))
+        .args(["--suite", "competitor_bench", "--baseline"])
+        .arg(&comp_base_path)
+        .arg("--current")
+        .arg(&tmp_curr)
+        .current_dir(manifest_dir)
+        .output()
+        .expect("run bench_compare.py on Cargo 1.100 layout v2 path");
+    assert!(
+        v2_out.status.success(),
+        "S54-R1: Cargo 1.100 build-dir layout v2 binary_path must pass provenance gate:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&v2_out.stdout),
+        String::from_utf8_lossy(&v2_out.stderr),
     );
 
     // Tampered cargo_lock_sha256 must fail closed.
