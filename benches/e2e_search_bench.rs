@@ -65,6 +65,8 @@ struct HostMetadata {
     binary_path: String,
     #[serde(default)]
     binary_sha256: String,
+    #[serde(default)]
+    rustc_vv: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,7 +248,8 @@ fn hardware_logical_cores() -> usize {
 #[path = "common/binary_meta.rs"]
 mod binary_meta;
 use binary_meta::{
-    detect_cargo_lock_sha256, detect_git_commit, detect_self_binary_path_and_sha256,
+    detect_cargo_lock_sha256, detect_git_commit, detect_rustc_vv,
+    detect_self_binary_path_and_sha256,
 };
 
 fn collect_host_metadata(pinned_core: usize) -> HostMetadata {
@@ -271,6 +274,7 @@ fn collect_host_metadata(pinned_core: usize) -> HostMetadata {
         timestamp_utc: detect_utc_timestamp(),
         binary_path,
         binary_sha256,
+        rustc_vv: detect_rustc_vv(),
     }
 }
 

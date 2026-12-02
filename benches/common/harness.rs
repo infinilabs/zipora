@@ -143,6 +143,8 @@ pub struct HostMetadata {
     pub binary_path: String,
     #[serde(default)]
     pub binary_sha256: String,
+    #[serde(default)]
+    pub rustc_vv: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,6 +224,7 @@ pub fn collect_host_metadata(pinned_core: usize) -> HostMetadata {
     let git_commit = super::binary_meta::detect_git_commit();
     let cargo_lock_sha256 = super::binary_meta::detect_cargo_lock_sha256();
     let (binary_path, binary_sha256) = detect_self_binary_path_and_sha256();
+    let rustc_vv = super::binary_meta::detect_rustc_vv();
 
     HostMetadata {
         host,
@@ -238,6 +241,7 @@ pub fn collect_host_metadata(pinned_core: usize) -> HostMetadata {
         cargo_lock_sha256,
         binary_path,
         binary_sha256,
+        rustc_vv,
     }
 }
 

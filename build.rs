@@ -1,16 +1,18 @@
 //! Build script for Zipora.
 //!
-//! Exports `ZIPORA_EFFECTIVE_RUSTFLAGS` for benchmark provenance headers and
-//! generates the C FFI header (`zipora.h`) via `cbindgen` when the `ffi`
-//! feature is enabled.
+//! Exports `ZIPORA_EFFECTIVE_RUSTFLAGS` and `ZIPORA_BUILD_RUSTC_VV` for
+//! benchmark provenance headers and generates the C FFI header (`zipora.h`)
+//! via `cbindgen` when the `ffi` feature is enabled.
 
 use std::env;
+use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-env-changed=RUSTFLAGS");
     println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
+    println!("cargo:rerun-if-env-changed=RUSTC");
 
     if let Ok(encoded) = env::var("CARGO_ENCODED_RUSTFLAGS") {
         let decoded = encoded
@@ -20,6 +22,19 @@ fn main() {
             .join(" ");
         if !decoded.is_empty() {
             println!("cargo:rustc-env=ZIPORA_EFFECTIVE_RUSTFLAGS={}", decoded);
+        }
+    }
+
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    if let Ok(output) = Command::new(rustc).arg("-Vv").output()
+        && output.status.success()
+        && let Ok(text) = String::from_utf8(output.stdout)
+    {
+        let normalized = text.replace("\r\n", "\n");
+        let trimmed = normalized.trim();
+        if !trimmed.is_empty() {
+            let escaped = trimmed.replace('\\', "\\\\").replace('\n', "\\n");
+            println!("cargo:rustc-env=ZIPORA_BUILD_RUSTC_VV={escaped}");
         }
     }
 

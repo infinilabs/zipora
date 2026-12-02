@@ -186,6 +186,50 @@ pub fn detect_git_commit() -> String {
     }
 }
 
+/// Resolves the verbatim `rustc -Vv` output for the compiler that built this binary (`REL-R2`).
+///
+/// Prefers the compile-time `ZIPORA_BUILD_RUSTC_VV` exported by `build.rs` (zero runtime
+/// subprocess spawn and immune to default-toolchain changes after compilation), falling back
+/// to `rustc -Vv` only when compiled outside Cargo's build script.
+pub fn detect_rustc_vv() -> String {
+    if let Some(encoded) = option_env!("ZIPORA_BUILD_RUSTC_VV") {
+        let mut out = String::with_capacity(encoded.len());
+        let mut chars = encoded.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        let trimmed = out.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .arg("-Vv")
+        .output()
+        .ok()
+        .and_then(|o| {
+            if o.status.success() {
+                String::from_utf8(o.stdout).ok()
+            } else {
+                None
+            }
+        })
+        .map(|s| s.replace("\r\n", "\n").trim().to_string())
+        .unwrap_or_default()
+}
+
 /// Computes the lower-case 64-character hex SHA-256 digest of `Cargo.lock` in the workspace root (`S54-R1`).
 pub fn detect_cargo_lock_sha256() -> String {
     let lock_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock");

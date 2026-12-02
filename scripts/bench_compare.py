@@ -57,6 +57,24 @@ def is_hex_str(s: str, min_len: int, max_len: int) -> bool:
     )
 
 
+def is_valid_rustc_vv(vv: str) -> bool:
+    lines = [ln.strip() for ln in vv.splitlines() if ln.strip()]
+    if not lines or not lines[0].startswith("rustc "):
+        return False
+    return any(ln.startswith("commit-hash:") for ln in lines) and any(
+        ln.startswith("LLVM version:") for ln in lines
+    )
+
+
+def summarize_rustc_vv(vv: str) -> str:
+    lines = [ln.strip() for ln in vv.splitlines() if ln.strip()]
+    if not lines:
+        return "<missing>"
+    first = lines[0]
+    llvm = next((ln for ln in lines if ln.startswith("LLVM version:")), "")
+    return f"{first} ({llvm})" if llvm else first
+
+
 def git_commit_exists(commit: str) -> bool:
     if not is_hex_str(commit, 7, 40):
         return False
@@ -311,8 +329,8 @@ def compare_benchmarks(
     prov_ok = True
     rows: List[Tuple[str, str, float, float, float, float, float, float, float, str]] = []
 
-    # 0. Header-only provenance verification via commit + rustflags + Cargo.lock SHA-256
-    # in both clean and dirty trees without disabling timing confirmation retries (S52-R1 / S54-R1).
+    # 0. Header-only provenance verification via commit + rustflags + rustc_vv + Cargo.lock SHA-256
+    # in both clean and dirty trees without disabling timing confirmation retries (S52-R1 / S54-R1 / REL-R2).
     suite_name = str(
         baseline_data.get("suite") or current_data.get("suite") or "core_bench"
     ).strip()
@@ -320,7 +338,7 @@ def compare_benchmarks(
 
     for label, doc in [("baseline", baseline_data), ("current", current_data)]:
         hm = doc.get("host_metadata", {}) or {}
-        if len(hm) > 14 or any(k.startswith("row_") for k in hm):
+        if len(hm) > 15 or any(k.startswith("row_") for k in hm):
             failures.append(
                 f"{label}.host_metadata: unexpected splice summary field present (S52-R1)"
             )
@@ -333,6 +351,7 @@ def compare_benchmarks(
         )
         lock_sha_val = str(hm.get("cargo_lock_sha256", "") or "").strip().lower()
         rustflags_val = str(hm.get("rustflags", "") or "").strip()
+        rustc_vv_val = str(hm.get("rustc_vv", "") or "").strip()
         sha_val = str(hm.get("binary_sha256", "") or "").strip().lower()
         bin_path_val = str(hm.get("binary_path", "") or "").strip()
         if not git_commit_exists(commit_check):
@@ -348,6 +367,11 @@ def compare_benchmarks(
         if not rustflags_val:
             failures.append(
                 f"{label}.host_metadata: missing or empty rustflags (S54-R1)"
+            )
+            prov_ok = False
+        if not is_valid_rustc_vv(rustc_vv_val):
+            failures.append(
+                f"{label}.host_metadata: missing or invalid rustc_vv '{summarize_rustc_vv(rustc_vv_val)}' (REL-R2)"
             )
             prov_ok = False
         if not is_hex_str(sha_val, 64, 64):
@@ -393,6 +417,8 @@ def compare_benchmarks(
     curr_lock_sha = str(curr_hm.get("cargo_lock_sha256", "") or "").strip().lower()
     base_rustflags = str(base_hm.get("rustflags", "") or "").strip()
     curr_rustflags = str(curr_hm.get("rustflags", "") or "").strip()
+    base_rustc_vv = str(base_hm.get("rustc_vv", "") or "").strip()
+    curr_rustc_vv = str(curr_hm.get("rustc_vv", "") or "").strip()
     base_sha = str(base_hm.get("binary_sha256", "") or "").strip().lower()
     base_bin_path = str(base_hm.get("binary_path", "") or "").strip()
     curr_sha = str(curr_hm.get("binary_sha256", "") or "").strip().lower()
@@ -402,6 +428,11 @@ def compare_benchmarks(
         if base_rustflags != curr_rustflags:
             failures.append(
                 f"provenance: current rustflags ('{curr_rustflags}') do not match baseline rustflags ('{base_rustflags}') (S54-R1)"
+            )
+        if base_rustc_vv != curr_rustc_vv:
+            failures.append(
+                f"provenance: current rustc_vv ({summarize_rustc_vv(curr_rustc_vv)}) "
+                f"does not match baseline rustc_vv ({summarize_rustc_vv(base_rustc_vv)}) (REL-R2)"
             )
 
         disk_lock_sha = compute_cargo_lock_sha256(None)
@@ -453,6 +484,9 @@ def compare_benchmarks(
                         .strip()
                         .lower()
                     )
+                    core_rustc_vv = (
+                        str(core_base_hm.get("rustc_vv", "") or "").strip()
+                    )
                     if base_commit != core_base_commit:
                         failures.append(
                             f"{suite_name} provenance: baseline git_commit ({base_commit}) "
@@ -462,6 +496,11 @@ def compare_benchmarks(
                         failures.append(
                             f"{suite_name} provenance: baseline rustflags "
                             f"do not match core_bench rustflags (S54-R1)"
+                        )
+                    if core_rustc_vv and base_rustc_vv != core_rustc_vv:
+                        failures.append(
+                            f"{suite_name} provenance: baseline rustc_vv ({summarize_rustc_vv(base_rustc_vv)}) "
+                            f"does not match core_bench rustc_vv ({summarize_rustc_vv(core_rustc_vv)}) (REL-R2)"
                         )
                     if core_lock_sha and base_lock_sha != core_lock_sha:
                         failures.append(
@@ -807,6 +846,20 @@ def main() -> int:
 
     baseline_data = load_json(baseline_path, is_baseline=True, host=host)
     current_data = load_json(current_path, is_baseline=False, host=host)
+
+    base_rustc_str = summarize_rustc_vv(
+        str((baseline_data.get("host_metadata") or {}).get("rustc_vv", "") or "")
+    )
+    curr_rustc_str = summarize_rustc_vv(
+        str((current_data.get("host_metadata") or {}).get("rustc_vv", "") or "")
+    )
+    print(f"  Baseline rustc: {base_rustc_str}")
+    print(f"  Current rustc : {curr_rustc_str}")
+    if base_rustc_str != curr_rustc_str:
+        print(
+            "  COMPILER MISMATCH: baseline and current run were built with different rustc versions (REL-R2)."
+        )
+    print()
 
     max_retries = max(0, args.confirm_retries)
     (
