@@ -158,37 +158,37 @@ cargo clippy --all-targets --all-features -- -D warnings
 详见 **[Stage 14 核心基准测试](docs/review/e1.md)**、**[Stage 15 竞品对比矩阵](docs/review/e2_e3.md)**、**[Stage 16 优化台账](docs/review/e4.md)** 以及 **[性能基准测试](docs/PERFORMANCE.md)**。
 
 <!-- BEGIN GENERATED PERF TABLE (scripts/perf_table.py) -->
-Measured on reference host `bindiego` (AMD EPYC 7B13, 64 logical cores, pinned core 23, `THP-off` via `PR_SET_THP_DISABLE`, `-C target-cpu=haswell -C target-feature=+bmi2,+avx2,+popcnt -C codegen-units=1 -C llvm-args=-align-loops=32`).
-Across all **197** head-to-head comparisons in [`docs/review/e2_e3.md`](docs/review/e2_e3.md) and [`docs/review/e4.md`](docs/review/e4.md), Zipora is **`LEADING` on 79/197** (primary within `-3.0%` and secondary space `<= +10.0%`) and **faster or tied on primary on 119/197 (60.4%)**.
+Measured on reference host `bindiego` (AMD EPYC 7B13, 64 logical cores, pinned core 23, `rustc 1.100.1 (20ddd0171 2026-11-25), LLVM 23.1.5`, `THP-off` via `PR_SET_THP_DISABLE`, `-C target-cpu=haswell -C target-feature=+bmi2,+avx2,+popcnt -C codegen-units=1 -C llvm-args=-align-loops=32`).
+Across all **197** head-to-head comparisons in [`docs/review/e2_e3.md`](docs/review/e2_e3.md) and [`docs/review/e4.md`](docs/review/e4.md), Zipora is **`LEADING` on 80/197** (primary within `-3.0%` and secondary space `<= +10.0%`) and **faster or tied on primary on 120/197 (60.9%)**.
 
 ### Head-to-Head Competitor Highlights (`benches/baselines/bindiego/competitor_bench.json` & `e2e_search.json`)
 
 | Family | Zipora Operation | Zipora (`min`) | Space / Secondary | Competitor | Competitor (`min`) | Speedup |
 |---|---|---:|---:|---|---:|---:|
-| Rank/Select (`1 Gbit`) | `RankSelectInterleaved256::rank1` | `36.76 ns/op` | `131.25% of raw` | `sucds::Rank9Sel` | `44.46 ns/op` | **`1.21x`** |
-| Rank/Select (`1 Gbit`) | `RankSelectSE256::select1` | `160.15 ns/op` | `137.50% of raw` | `sucds::Rank9Sel` | `205.58 ns/op` | **`1.28x`** |
-| Elias-Fano (`100k`) | `EliasFano::next_geq` (uniform) | `22.26 ns/op` | `8.62 bits/elem` | `sucds::EliasFano` | `48.14 ns/op` | **`2.16x`** |
-| Elias-Fano (`100k`) | `OptimalPartitionedEliasFano::next_geq` | `20.97 ns/op` | `5.55 bits/elem` | `vers-vecs::EliasFanoVec` | `61.03 ns/op` | **`2.91x`** |
-| Elias-Fano (`100k`) | `ClusteredEliasFano::get` (dense) | `3.40 ns/op` | `2.51 bits/elem` | `sucds::EliasFano` | `8.06 ns/op` | **`2.37x`** |
-| Tries (`1M` keys) | `DoubleArrayTrie::contains` (shared prefix) | `246.30 ns/op` | `25.60 B/key` | `qp-trie::Trie` | `502.05 ns/op` | **`2.04x`** |
-| Tries (`1M` keys) | `CsppTrie::contains` (shared prefix) | `186.86 ns/op` | `9.60 B/key` | `radix_trie::Trie` | `985.93 ns/op` | **`5.28x`** |
-| Hash Maps (`1M` keys) | `ZiporaHashMap<[u8; 16], u64>::get` | `75.69 ns/op` | `52.43 B/entry` | `hashbrown::HashMap` (`ahash`) | `204.97 ns/op` | **`2.71x`** |
-| Hash Maps (`1M` keys) | `ZiporaHashMap<u64, u64>::get` | `73.96 ns/op` | `35.65 B/entry` | `std::collections::HashMap` | `97.25 ns/op` | **`1.31x`** |
-| Entropy (`64 KiB`) | `HuffmanDecoder::decode` (O0) | `1.91 ns/byte` | `4.01 bits/B` | `huffman-compress` | `9.40 ns/byte` | **`4.92x`** |
-| Entropy (`64 KiB`) | `Rans64Decoder<ParallelX4>::decode` | `2.47 ns/byte` | `4.05 bits/B` | `constriction` ANS | `6.17 ns/byte` | **`2.50x`** |
-| Integer Codecs (`100k`) | `StreamVByte::encode_deltas` (SSSE3) | `0.48 ns/int` | `10.00 bits/int` | `stream-vbyte` SIMD | `1.28 ns/int` | **`2.67x`** |
-| Integer Codecs (`100k`) | `StreamVByte::decode_into` (SSSE3) | `0.19 ns/int` | `10.00 bits/int` | `stream-vbyte` SIMD | `0.24 ns/int` | **`1.28x`** |
-| Radix Sort (`10M`) | `RadixSort::sort_u32` (hybrid MSB+LSD) | `5.70 ns/elem` | `8.00 B/elem` | `voracious_radix_sort` | `10.08 ns/elem` | **`1.77x`** |
-| String Search (`64 KiB`) | `simd_strchr` (128B AVX2) | `644.69 ns/call` | `0 B aux` | `memchr::memchr` | `635.86 ns/call` | **`0.99x`** |
-| String Search (`64 KiB`) | `simd_strstr` (128B AVX2) | `650.93 ns/call` | `0 B aux` | `memchr::memmem` | `1643.44 ns/call` | **`2.52x`** |
-| Systemic Search (`100k` docs) | `Zipora BMW` top-10 (`p50 = 20.34 us`) | `20,269.7 QPS` | `1.221 B/posting` (postings) | `tantivy` v0.26.2 (`p50 = 54.64 us`) | `12,073.4 QPS` | **`1.68x`** (`2.27x` vs uncompressed) |
+| Rank/Select (`1 Gbit`) | `RankSelectInterleaved256::rank1` | `35.96 ns/op` | `131.25% of raw` | `sucds::Rank9Sel` | `44.42 ns/op` | **`1.24x`** |
+| Rank/Select (`1 Gbit`) | `RankSelectSE256::select1` | `143.68 ns/op` | `137.50% of raw` | `sucds::Rank9Sel` | `214.47 ns/op` | **`1.49x`** |
+| Elias-Fano (`100k`) | `EliasFano::next_geq` (uniform) | `22.63 ns/op` | `8.62 bits/elem` | `sucds::EliasFano` | `47.91 ns/op` | **`2.12x`** |
+| Elias-Fano (`100k`) | `OptimalPartitionedEliasFano::next_geq` | `20.67 ns/op` | `5.55 bits/elem` | `vers-vecs::EliasFanoVec` | `60.88 ns/op` | **`2.95x`** |
+| Elias-Fano (`100k`) | `ClusteredEliasFano::get` (dense) | `3.70 ns/op` | `2.51 bits/elem` | `sucds::EliasFano` | `8.10 ns/op` | **`2.19x`** |
+| Tries (`1M` keys) | `DoubleArrayTrie::contains` (shared prefix) | `235.25 ns/op` | `25.60 B/key` | `qp-trie::Trie` | `517.61 ns/op` | **`2.20x`** |
+| Tries (`1M` keys) | `CsppTrie::contains` (shared prefix) | `164.35 ns/op` | `9.60 B/key` | `radix_trie::Trie` | `1010.63 ns/op` | **`6.15x`** |
+| Hash Maps (`1M` keys) | `ZiporaHashMap<[u8; 16], u64>::get` | `77.26 ns/op` | `52.43 B/entry` | `hashbrown::HashMap` (`ahash`) | `185.60 ns/op` | **`2.40x`** |
+| Hash Maps (`1M` keys) | `ZiporaHashMap<u64, u64>::get` | `65.29 ns/op` | `35.65 B/entry` | `std::collections::HashMap` | `90.87 ns/op` | **`1.39x`** |
+| Entropy (`64 KiB`) | `HuffmanDecoder::decode` (O0) | `1.94 ns/byte` | `4.01 bits/B` | `huffman-compress` | `10.06 ns/byte` | **`5.18x`** |
+| Entropy (`64 KiB`) | `Rans64Decoder<ParallelX4>::decode` | `2.24 ns/byte` | `4.05 bits/B` | `constriction` ANS | `6.14 ns/byte` | **`2.75x`** |
+| Integer Codecs (`100k`) | `StreamVByte::encode_deltas` (SSSE3) | `0.47 ns/int` | `10.00 bits/int` | `stream-vbyte` SIMD | `1.32 ns/int` | **`2.80x`** |
+| Integer Codecs (`100k`) | `StreamVByte::decode_into` (SSSE3) | `0.19 ns/int` | `10.00 bits/int` | `stream-vbyte` SIMD | `0.24 ns/int` | **`1.29x`** |
+| Radix Sort (`10M`) | `RadixSort::sort_u32` (hybrid MSB+LSD) | `5.70 ns/elem` | `7.96 B/elem` | `voracious_radix_sort` | `10.08 ns/elem` | **`1.77x`** |
+| String Search (`64 KiB`) | `simd_strchr` (128B AVX2) | `646.48 ns/call` | `0 B aux` | `memchr::memchr` | `635.94 ns/call` | **`0.98x`** |
+| String Search (`64 KiB`) | `simd_strstr` (128B AVX2) | `650.78 ns/call` | `0 B aux` | `memchr::memmem` | `1665.31 ns/call` | **`2.56x`** |
+| Systemic Search (`100k` docs) | `Zipora BMW` top-10 (`p50 = 20.85 us`) | `20,450.1 QPS` | `1.221 B/posting` (postings) | `tantivy` v0.26.2 (`p50 = 54.40 us`) | `12,040.0 QPS` | **`1.70x`** (`2.34x` vs uncompressed) |
 
 ### Additional Core Suite Baselines (`benches/baselines/bindiego/core_bench.json`)
 
-- **BM25 & Fieldnorm Scoring**: `Bm25BatchScorer` AVX2 batch `0.4748 ns/doc`, `FieldnormEncoder::build_score_table` `0.1692 ns/cell` (`1.0 B/doc` fieldnorms).
-- **Memory Pools**: `LockFreeMemoryPool` 64B alloc+free `9.106 ns/op` (1T) / `9.118 ns/op` (4T).
-- **Rank9 (`1 Gbit`)**: `Rank9::rank1` `44.65 ns/op` at `25.00%` space overhead.
-- **Suffix Array (`10M` bytes, SA-IS)**: construction `77.43 ns/byte` (`5.05 B/byte`), `search_range` query `1056.11 ns/op`.
+- **BM25 & Fieldnorm Scoring**: `Bm25BatchScorer` AVX2 batch `0.4741 ns/doc`, `FieldnormEncoder::build_score_table` `0.1687 ns/cell` (`1.0 B/doc` fieldnorms).
+- **Memory Pools**: `LockFreeMemoryPool` 64B alloc+free `8.985 ns/op` (1T) / `8.975 ns/op` (4T).
+- **Rank9 (`1 Gbit`)**: `Rank9::rank1` `45.06 ns/op` at `25.00%` space overhead.
+- **Suffix Array (`10M` bytes, SA-IS)**: construction `75.08 ns/byte` (`5.05 B/byte`), `search_range` query `1013.55 ns/op`.
 <!-- END GENERATED PERF TABLE (scripts/perf_table.py) -->
 
 ## 支持的平台

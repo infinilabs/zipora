@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Benchmarks & Provenance
+- **Rust `1.100.1` (`LLVM 23.1.5`) 3-pass quiet-host re-baseline (`REL-R1`, `0664ad6` / `02e6df9`)**: Re-baselined `core_bench`, `competitor_bench`, and `e2e_search` on `bindiego` (`AMD EPYC 7B13`, `PR_SET_THP_DISABLE = 1`, `BENCH_RUSTFLAGS`) under `rustc 1.100.1 (20ddd0171 2026-11-25), LLVM 23.1.5` as the per-row minimum over 3 quiet full passes (`start load1 < 3.0`, `peak load1 < 4.0`, `0` concurrent builds), and stated the compiler version next to all published numbers in `README.md`, `README_cn.md`, `docs/PERFORMANCE.md`, and `docs/review/{e1,e2_e3,e4}.md`.
+  - E3 standing moved from `79/197` (`v5.1.0` on `rustc 1.97.1`) to **`80/197 LEADING`** (`120/197 = 60.9%` primary faster/tied; `zipora_hash_map/{get_u64,insert_u64}` vs `hashbrown+ahash` flipped `GAP -> LEADING`, `gold_hash_map/get_u64` vs `std` flipped `LEADING -> GAP`); `e2e_search` measured `20,450.10 QPS` (`1.70x` vs `tantivy` `12,039.95 QPS`, `2.34x` vs uncompressed `8,721.77 QPS`, `recall@10 = 1.0`).
+- **`search_and_scoring/bm25_score_single` under `rustc 1.99.1–1.100.1` (`REL-R1`)**: Assembly diffing (`1.97.1` vs `1.100.1`) and inline-asm stack-slot ablations (`docs/review/e4.md` §2.4) confirmed that `Bm25BatchScorer::score()` itself did not regress (LLVM 23 actually hoists `idf_k1p1` out of RIP-relative memory into `%xmm3`; standalone `Bm25BatchScorer::score()` probes are flat at `1.057 -> 1.073 ns/doc` without `black_box` and `1.469 -> 1.484 ns/doc` with `black_box`). The `+15..18%` shift (`2.281 -> 2.685 ns/doc` core, `2.286 -> 2.634 ns/doc` competitor) comes from LLVM 23 `StackColoring` assigning the inlined benchmark caller's two `std::hint::black_box()` temporaries to separate 64B cache lines (`0xa0(%rsp)` / `0x1e0(%rsp)` vs shared `0x180(%rsp)` in `1.97.1`), preventing Zen 3 Store Coalescing Buffer coalescing. Documented and re-baselined without altering library code or the benchmark harness.
+- **Compiler version provenance (`REL-R2`, `0664ad6`)**: `build.rs` now captures compile-time `rustc -Vv` into `ZIPORA_BUILD_RUSTC_VV`, all three benchmark binaries record `host_metadata.rustc_vv`, and `scripts/bench_compare.py` prints baseline vs current compiler versions and fails closed with a `COMPILER MISMATCH` diagnostic when they differ (without disabling `--confirm-retries`).
+
+### CI
+- **`Latest Dependencies` job (`REL-R3`, `8cf82a7`)**: Updated `.github/workflows/ci.yml` `latest_deps` to skip `test_s54_r1_provenance_across_checkouts_dirty_trees_and_retries_not_disabled` (which intentionally asserts that workspace `Cargo.lock` matches the committed baseline lockfile) after `cargo update`, added `--no-fail-fast`, and added an explicit `--doc` test step so all test binaries and doctests run against updated dependencies.
+
 ## [5.1.0] - 2026-12-01
 
 ### Format and API Compatibility
@@ -17,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Implemented `DataInput::{remaining_bytes, position, has_remaining}` on `MemoryMappedInput`.
 
 ### Performance
-Measured on reference host `bindiego` (`AMD EPYC 7B13`, `PR_SET_THP_DISABLE = 1`, `BENCH_RUSTFLAGS`) comparing the quiet-host 3-pass per-row-minimum `bd5680e` (`c7d5e10`) baselines against the Task 3.0 `9fe2ea4` (`a0693e8`) baselines (E3 standing improved from **`67/197`** to **`79/197 LEADING`**, with **`119/197`** primary faster/tied and `12` `GAP -> LEADING` flips with `0` regressions):
+Measured on reference host `bindiego` (`AMD EPYC 7B13`, `PR_SET_THP_DISABLE = 1`, `BENCH_RUSTFLAGS`, **`rustc 1.97.1 (8bab26f4f 2026-07-14), LLVM 22.1.6`**) comparing the quiet-host 3-pass per-row-minimum `bd5680e` (`c7d5e10`) baselines against the Task 3.0 `9fe2ea4` (`a0693e8`) baselines (E3 standing improved from **`67/197`** to **`79/197 LEADING`**, with **`119/197`** primary faster/tied and `12` `GAP -> LEADING` flips with `0` regressions; note that release commit `ac08040` subsequently updated compiler compatibility to `rustc 1.100.1`, whose re-baselined numbers are tracked under `[Unreleased]` above):
 
 - **Task 3.1 — `SuffixArray` (`ea2da2c`)**: Stored suffix entries as `u32` (halving SA memory from `9.05 -> 5.05 B/byte`, `-44.19%`) and replaced two-pass search with one-pass LCP-carried `equal_range` + 8-byte comparisons and software prefetch.
   - `suffix_array/search_query`: `1732.11 -> 990.99 ns/op` (`-42.79%` competitor) / `1621.91 -> 1056.11 ns/op` (`-34.88%` core); `suffix_array/construct` moved `91.00 -> 74.60 ns/byte` (`-18.01%` competitor) / `87.76 -> 77.43 ns/byte` (`-11.77%` core; flat within noise in 10-round interleaved A/B). Flips `suffix_array` from `0/8` to `5/8` `LEADING`.

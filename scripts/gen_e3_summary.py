@@ -112,6 +112,18 @@ def explain_parity_delta(name: str, delta_pct: float) -> str:
     )
 
 
+def format_rustc_summary(hm: dict[str, Any]) -> str:
+    raw = str(hm.get("rustc_vv", "") or "").strip()
+    assert raw.startswith("rustc "), f"missing or invalid host_metadata.rustc_vv: {raw!r}"
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    ver = lines[0]
+    llvm = next((ln for ln in lines if ln.startswith("LLVM version:")), "")
+    if llvm:
+        llvm_ver = llvm.split(":", 1)[1].strip()
+        return f"{ver}, LLVM {llvm_ver}"
+    return ver
+
+
 def verify_and_summarize(
     comp_data: dict[str, Any],
     core_data: dict[str, Any],
@@ -121,12 +133,16 @@ def verify_and_summarize(
     core_benches = {b["name"]: b for b in core_data["benchmarks"]}
     comparisons = comp_data["same_run_comparisons"]
 
-    # 1. Verify header-only provenance (S52-R1) and arithmetic on every SameRunComparison row
+    # 1. Verify header-only provenance (S52-R1 / REL-R2) and arithmetic on every SameRunComparison row
+    rustc_vals = set()
     for doc in (comp_data, core_data, e2e_data):
         hm = doc.get("host_metadata", {})
         assert hm.get("git_commit") and len(hm.get("binary_sha256", "")) == 64, hm
+        format_rustc_summary(hm)
+        rustc_vals.add(hm.get("rustc_vv"))
         for b in doc["benchmarks"]:
             assert len(b) == 12, b["name"]
+    assert len(rustc_vals) == 1, f"mismatched rustc_vv across suites: {rustc_vals}"
     for row in comparisons:
         zb = comp_benches[row["zipora_bench"]]
         cb = comp_benches[row["competitor_bench"]]
@@ -505,6 +521,7 @@ def generate_markdown(
     totals = summary["totals"]
     e11 = summary["e11"]
     meta = comp_data["host_metadata"]
+    rustc_summary = format_rustc_summary(meta)
     outliers = [r for r in summary["parity_rows"] if abs(r["delta_pct"]) > 5.0]
     profiles_by_id = {p["section_id"]: p for p in profiles_data["profiles"]}
     gap_sections = build_gap_analysis_sections(summary, profiles_by_id)
@@ -515,7 +532,7 @@ def generate_markdown(
     lines: list[str] = []
     lines.append("# Stage 15 & Stage 16 Review Ledger: `S41-R1..R3` + `S42-R1..R8` + `S43-R1..R4` + `S44-R1..R3` + `S45-R1..R4` + `S46-R1..R2` + Phase E (`E2` Competitor Matrix, `E3` Standing Table, & `E4` Optimization Leads)")
     lines.append("")
-    lines.append("> **Generated directly from committed JSON baselines** (`benches/baselines/bindiego/{competitor_bench,core_bench,e2e_search,e3_gap_profiles}.json`) via `python3 scripts/gen_e3_summary.py --write-doc docs/review/e2_e3.md` (`S42-R2`, `S43-R4`, `S44-R2..R3`, `S45-R1..R4`, `S46-R1..R2`, `E4`). See also `docs/review/e4.md` for the complete Stage 15 (`b4148fc`) vs Stage 16 (`HEAD`) `E4` optimization ledger.")
+    lines.append(f"> **Generated directly from committed JSON baselines** (`benches/baselines/bindiego/{{competitor_bench,core_bench,e2e_search,e3_gap_profiles}}.json`; host `{meta['host']}`, commit `{meta['git_commit']}`, compiler `{rustc_summary}`, per-row minimum over >= 3 quiet runs) via `python3 scripts/gen_e3_summary.py --write-doc docs/review/e2_e3.md` (`S42-R2`, `S43-R4`, `S44-R2..R3`, `S45-R1..R4`, `S46-R1..R2`, `E4`, `REL-R1`, `REL-R2`). See also `docs/review/e4.md` for the complete Stage 15 (`b4148fc`) vs Stage 16 (`HEAD`) `E4` optimization ledger and Phase 3 / `REL-R1` re-baseline records.")
     lines.append("")
     lines.append("## 1. Scope & Commit Table (`db6c6bb..HEAD`)")
     lines.append("")
@@ -575,7 +592,7 @@ def generate_markdown(
     lines.append("")
     lines.append("### 2.3 `S42-R2` + `S42-R3` + `S42-R6` + `S52-R1`: Clean-Tree Full Re-Baseline, Header-Only Provenance, & Cross-Binary Parity")
     lines.append(f"- **`S42-R6`**: Created backup ref `backup/pre-s42` at `0788daa` and folded the four `clippy::manual_div_ceil` fixes into `6717a11` and `cb054b9`; every commit in `db6c6bb..HEAD` passes `make sanity`.")
-    lines.append(f"- **`S42-R3` & `S52-R1`**: Compiled and ran full quiet-host re-baselines of `core_bench`, `competitor_bench`, and `e2e_search_bench` from clean committed tree `{meta['git_commit']}` (`competitor_bench` `binary_sha256 = {meta['binary_sha256'][:16]}...`, `core_bench` `binary_sha256 = {core_data['host_metadata']['binary_sha256'][:16]}...`, `e2e_search` `binary_sha256 = {e2e_data['host_metadata']['binary_sha256'][:16]}...`) using the full `Makefile` `BENCH_RUSTFLAGS` (`{meta['rustflags']}`), with header-only provenance verified by `scripts/bench_compare.py` rebuilding `core_bench` and comparing its SHA-256 (`S52-R1`).")
+    lines.append(f"- **`S42-R3`, `S52-R1`, & `REL-R2`**: Compiled and ran full quiet-host re-baselines of `core_bench`, `competitor_bench`, and `e2e_search_bench` from clean committed tree `{meta['git_commit']}` with `{rustc_summary}` (`competitor_bench` `binary_sha256 = {meta['binary_sha256'][:16]}...`, `core_bench` `binary_sha256 = {core_data['host_metadata']['binary_sha256'][:16]}...`, `e2e_search` `binary_sha256 = {e2e_data['host_metadata']['binary_sha256'][:16]}...`) using the full `Makefile` `BENCH_RUSTFLAGS` (`{meta['rustflags']}`), with header-only provenance verified in `scripts/bench_compare.py` (`git_commit`, `rustflags`, `cargo_lock_sha256`, `rustc_vv`, and `binary_sha256`).")
     lines.append(f"- **`simd_strstr_64kib` Cross-Binary Delta Resolved (`S42-R3` + `S43-R2`)**: Building `competitor_bench` with the full `BENCH_RUSTFLAGS` and aligning `core_bench.rs` (`haystack0`) brings `search_and_scoring/simd_strstr_64kib` to **`{cb['search_and_scoring/simd_strstr_64kib']['min_ns_per_op']:.4f} ns/call`** vs `core_bench.json`'s **`{summary['core_benches']['search_and_scoring/simd_strstr_64kib']['min_ns_per_op']:.4f} ns/call`** (**`{(cb['search_and_scoring/simd_strstr_64kib']['min_ns_per_op'] - summary['core_benches']['search_and_scoring/simd_strstr_64kib']['min_ns_per_op']) / summary['core_benches']['search_and_scoring/simd_strstr_64kib']['min_ns_per_op'] * 100.0:+.2f}%`**).")
     lines.append(f"- **Condition 2 Parity (`{summary['within_5pct']}/80` within `±5.0%`, `{summary['within_9pct']}/80` within `±9.0%`, `{len(outliers)}/80` explained in §3.2)**: In `f746fdb` (`S47-R10` / `S48-R6`), `radix_sort/*` and `suffix_array/*` in `core_bench.rs` were aligned from 2-instance rings to `1` instance matching `competitor_bench.rs`, and every row in each JSON baseline is measured in a single full run of its own suite's binary without cross-suite copying (`S48-R6`, `S52-R1`).")
     lines.append("")
@@ -624,7 +641,7 @@ def generate_markdown(
     lines.append("- **`S45-R1`, `S46-R1`, `S47-R10`, `S48-R6`, `S52-R1`, `S53-R3`, `S54-R1`, & `S54-R2` (Native Per-Binary Baselines, 1-Instance `core_bench.rs` Alignment, Header-Only Provenance, + `docs/review/e1.md` Sync)**:")
     lines.append("  - Moved `take_prealloc_record_buffers` to after the timed loop (`benches/common/harness.rs:716`) and marked it `#[inline(never)]`, and aligned `simd_strchr_64kib` and `simd_strstr_64kib` across both binaries (`"
                  f"{summary['core_benches']['search_and_scoring/simd_strchr_64kib']['min_ns_per_op']:.4f} ns/call` vs `{cb['search_and_scoring/simd_strchr_64kib']['min_ns_per_op']:.4f} ns/call` on `strchr`; `{summary['core_benches']['search_and_scoring/simd_strstr_64kib']['min_ns_per_op']:.4f} ns/call` vs `{cb['search_and_scoring/simd_strstr_64kib']['min_ns_per_op']:.4f} ns/call` on `strstr`).")
-    lines.append(f"  - In `f746fdb`, `446401d`, and `S52-R1`, `rank_select`, `radix_sort` (`lsd_u32`, `lsd_u64`, `kv_u64_u64`), and `suffix_array` (`construct`, `search_query`) in `benches/core_bench.rs` were aligned from 2-instance rings to `1` instance matching `benches/competitor_bench.rs` (removing the `96 MiB` and `432 MiB` `_spacer` heap allocations in `benches/core_bench.rs` and restoring `suffix_array/construct` to `trials = 3` (`warmup_calls = 1`) in `446401d` matching `f746fdb^`, while `suffix_array/search_query` has used `max_regression_pct = 9.0%` since `20ebfed`), while `tries/*/lookup` (`2–8` replicas), `hash_maps` (`2`-map rings, with `ahash::RandomState` on `ZiporaHashMap` and default `StdSipHasher13` on `GoldHashMap` in `core_bench.rs` vs `ahash` on `1` map in `competitor_bench.rs`), `memory_pools/secure_pool` (`64`-pool ring), `elias_fano` (`4`-instance ring), and `entropy/huffman_o1/decode_64kib` + `huffman_o2/{{encode,decode}}_64kib` (`8`-instance rings) retain their multi-instance `core_bench.rs` harnesses (documented in §3.2). Following `S54-R2`, for `v5.1.0` (Task 3.11 / `T311-R1`) every row in `core_bench.json` (`80/80`), `competitor_bench.json` (`181/181` + `196` same-binary `same_run_comparisons`), and `e2e_search.json` (`7/7`) is the per-row minimum over >= 3 quiet runs (`start load1 < 4`, `0` concurrent builds, zero cross-commit/cross-binary row splicing, zero threshold changes) of its own suite's binary at `{comp_data['host_metadata']['git_commit']}` (`core_bench` `{core_data['host_metadata']['binary_sha256'][:16]}...`, `competitor_bench` `{comp_data['host_metadata']['binary_sha256'][:16]}...`, `e2e_search` `{e2e_data['host_metadata']['binary_sha256'][:16]}...`), with header-only provenance verified in `scripts/bench_compare.py` via `git_commit`, `rustflags`, and `cargo_lock_sha256` without disabling `--confirm-retries` (`S52-R1`, `S53-R3`, `S54-R1`, `S54-R2`; `suffix_array/construct = {summary['core_benches']['suffix_array/construct']['min_ns_per_op']:.4f} ns/byte` in `core_bench` / `{cb['suffix_array/construct']['min_ns_per_op']:.4f} ns/byte` in `competitor_bench`, `suffix_array/search_query = {summary['core_benches']['suffix_array/search_query']['min_ns_per_op']:.4f} ns/op` in `core_bench` / `{cb['suffix_array/search_query']['min_ns_per_op']:.4f} ns/op` in `competitor_bench`, `int_codecs/stream_vbyte/decode_into = {summary['core_benches']['int_codecs/stream_vbyte/decode_into']['min_ns_per_op']:.4f} ns/int` in `core_bench` / `{cb['int_codecs/stream_vbyte/decode_into']['min_ns_per_op']:.4f} ns/int` in `competitor_bench`), and synchronized with `docs/review/e1.md`, `docs/review/e2_e3.md`, and `docs/review/e4.md`.")
+    lines.append(f"  - In `f746fdb`, `446401d`, and `S52-R1`, `rank_select`, `radix_sort` (`lsd_u32`, `lsd_u64`, `kv_u64_u64`), and `suffix_array` (`construct`, `search_query`) in `benches/core_bench.rs` were aligned from 2-instance rings to `1` instance matching `benches/competitor_bench.rs` (removing the `96 MiB` and `432 MiB` `_spacer` heap allocations in `benches/core_bench.rs` and restoring `suffix_array/construct` to `trials = 3` (`warmup_calls = 1`) in `446401d` matching `f746fdb^`, while `suffix_array/search_query` has used `max_regression_pct = 9.0%` since `20ebfed`), while `tries/*/lookup` (`2–8` replicas), `hash_maps` (`2`-map rings, with `ahash::RandomState` on `ZiporaHashMap` and default `StdSipHasher13` on `GoldHashMap` in `core_bench.rs` vs `ahash` on `1` map in `competitor_bench.rs`), `memory_pools/secure_pool` (`64`-pool ring), `elias_fano` (`4`-instance ring), and `entropy/huffman_o1/decode_64kib` + `huffman_o2/{{encode,decode}}_64kib` (`8`-instance rings) retain their multi-instance `core_bench.rs` harnesses (documented in §3.2). Following `S54-R2`, every row in `core_bench.json` (`80/80`), `competitor_bench.json` (`181/181` + `196` same-binary `same_run_comparisons`), and `e2e_search.json` (`7/7`) is the per-row minimum over >= 3 quiet runs (`start load1 < 4`, `0` concurrent builds, zero cross-commit/cross-binary row splicing, zero threshold changes) of its own suite's binary at `{comp_data['host_metadata']['git_commit']}` built with `{rustc_summary}` (`core_bench` `{core_data['host_metadata']['binary_sha256'][:16]}...`, `competitor_bench` `{comp_data['host_metadata']['binary_sha256'][:16]}...`, `e2e_search` `{e2e_data['host_metadata']['binary_sha256'][:16]}...`; prior `v5.1.0` `bd5680e`/`c7d5e10` baselines were measured on `rustc 1.97.1 (8bab26f4f 2026-07-14), LLVM 22.1.6`), with header-only provenance verified in `scripts/bench_compare.py` via `git_commit`, `rustflags`, `cargo_lock_sha256`, and `rustc_vv` without disabling `--confirm-retries` (`S52-R1`, `S53-R3`, `S54-R1`, `S54-R2`, `REL-R1`, `REL-R2`; `suffix_array/construct = {summary['core_benches']['suffix_array/construct']['min_ns_per_op']:.4f} ns/byte` in `core_bench` / `{cb['suffix_array/construct']['min_ns_per_op']:.4f} ns/byte` in `competitor_bench`, `suffix_array/search_query = {summary['core_benches']['suffix_array/search_query']['min_ns_per_op']:.4f} ns/op` in `core_bench` / `{cb['suffix_array/search_query']['min_ns_per_op']:.4f} ns/op` in `competitor_bench`, `int_codecs/stream_vbyte/decode_into = {summary['core_benches']['int_codecs/stream_vbyte/decode_into']['min_ns_per_op']:.4f} ns/int` in `core_bench` / `{cb['int_codecs/stream_vbyte/decode_into']['min_ns_per_op']:.4f} ns/int` in `competitor_bench`), and synchronized with `docs/review/e1.md`, `docs/review/e2_e3.md`, and `docs/review/e4.md`.")
     lines.append("- **`S45-R2` & `S46-R2` (`make bench_competitors` Third-Party Row Accounting `95 + 6 = 101` & `_zipora_competitor_bench_text_pad` Documentation)**:")
     lines.append("  - In `scripts/bench_compare.py`, all `181` rows in `competitor_bench.json` are strictly gated for presence (`MISSING`) and `dataset_size` integrity (`exit 1`). Of those `181` rows, **`86` are Zipora rows** (`80` shared with `core_bench.json` + `6` `elias_fano/*/ef_select,cef_select` rows) and are strictly gated on their `min_ns_per_op` regression thresholds (`REGRESSED` -> `--confirm-retries 5` -> `exit 1`). The remaining **`101` are third-party competitor-only rows**: **`95` timing-compared rows** derived from `same_run_comparisons` (`competitor_only_names`, reported informationally as `INFO(comp)` so third-party DRAM bandwidth contention under a 48-job `cargo build` loop never causes false gate failures) plus **`6` `enforce_threshold: false` `build_1m` rows** (`rank_select/{sucds_rank9,sucds_darray,vers_vecs,bitm}/build_1m` and `elias_fano/{sucds,vers_vecs}/build_1m`, `95 + 6 = 101`). Documented `_zipora_competitor_bench_text_pad` in `benches/competitor_bench.rs:235-238` (`S46-R2`).")
     lines.append("- **`S45-R3` (MEDIUM — Allocator Policy Disclosure in §4)**:")
@@ -678,6 +695,7 @@ def generate_markdown(
     lines.append(f"## 4. `E3` — Standing Table Across All {totals['total']} Same-Run Competitor Comparisons")
     lines.append("")
     lines.append("### 4.1 Definition of the `E3` Bar & Benchmark Allocator Policy (`S44-R1` / `S45-R3` Disclosure)")
+    lines.append(f"- **Compiler & Provenance (`REL-R1` / `REL-R2`)**: Measured on `{meta['host']}` with `{rustc_summary}` at commit `{meta['git_commit']}` (`{meta['rustflags']}`, `THP-off` via `PR_SET_THP_DISABLE`, per-row minimum over >= 3 quiet passes).")
     lines.append(f"- **Workload Invariant (`S42-R1`)**: Every comparison in `competitor_bench.json` (`{len(summary['comparisons'])}` rows) and `e2e_search.json` (`1` row) runs **1 instance vs 1 instance (`1 vs 1`)** on the identical dataset and query stream with zero per-side heap spacers.")
     lines.append("- **Primary metric**: operation latency (`min_ns_per_op` in `ns/op`, `ns/elem`, `ns/byte`, `ns/int`, `ns/call`, or `ns/query`, lower is better).")
     lines.append("- **Secondary metric**: memory footprint or compressed size (`% of raw bitvector`, `bits/elem`, `bytes/key`, `bytes/entry`, `bits/byte`, `bits/int`, `bytes/elem`, `bytes/byte`, `aux bytes`, or `bytes/posting`, lower is better).")
@@ -699,7 +717,7 @@ def generate_markdown(
     lines.append("- **Memory pools (`benches/competitors/space_probe.rs`, `benches/competitors/memory_pools.rs`)**: Each `memory_pools/*_bytes_per_256b_slot` metric is measured in a fresh child process (`competitor_bench --space-probe <key> 0`, dispatched before `init_bench_allocator_policy()` so glibc uses default `malloc` settings and cannot reuse retained parent-arena pages) as the RSS delta across `65,536` live `256`-byte allocations (`(after - before) / 65_536`). `rss_bytes()` reads exact page-table `Rss:` from `/proc/self/smaps_rollup` (avoiding `/proc/self/statm`'s batched per-CPU counter lag on Linux >= 6.2), and `touch_spare_capacity()` writes one volatile byte per `4 KiB` page of the pointer/guard vectors up front so vector backing pages are never counted in the pool RSS delta. `SecurePoolConfig::max_chunks` (`1,024` in the timed `secure_pool/*` rows) is stored as metadata and not enforced by `SecureMemoryPool`, so the `secure` space probe uses the timed config (`SecurePoolConfig::new(256, 1024, 8)` with `enable_hot_cold_separation = false` and `enable_huge_pages = false`) unchanged.")
     lines.append("- **Radix sort (`benches/competitors/space_probe.rs`, `benches/competitors/radix_sort.rs`)**: Each `radix_sort/*_bytes_per_elem` metric is measured in a fresh child process (`competitor_bench --space-probe <key> <n>`) as `size_of::<Elem>() + (VmHWM - Rss_before) / n` over one sort, after generating the input buffer and resetting `VmHWM` via `/proc/self/clear_refs` (`\"5\"`). Because `VmHWM` in `/proc/self/status` reflects approximate batched kernel RSS counters, the probe always clamps `n` to at least the spec size (`n.max(10_000_000)`), where measurements are repeatable within `±0.5%`–`±2%` across runs.")
     lines.append("")
-    lines.append(f"### 4.2 Summary by Family (`{len(summary['comparisons'])}` Core Comparisons + `1` E1.1 `tantivy` Comparison = `{totals['total']}` Total)")
+    lines.append(f"### 4.2 Summary by Family (`{len(summary['comparisons'])}` Core Comparisons + `1` E1.1 `tantivy` Comparison = `{totals['total']}` Total; `{rustc_summary}`)")
     lines.append("")
     lines.append("| Family | Total | `LEADING` | Faster/Tied Primary (`Sec > +10%`) | Faster/Tied Primary Total | Slower Primary | Total `GAP` | Gap ID |")
     lines.append("|---|---:|---:|---:|---:|---:|---:|---|")
@@ -859,9 +877,10 @@ def main() -> int:
     cb = summary["comp_benches"]
     core_b = summary["core_benches"]
     sp = comp_data["space_metrics"]
+    rustc_summary = format_rustc_summary(comp_data["host_metadata"])
     print(
         f"Verified {len(comp_data['benchmarks'])} benchmarks and {totals['total']} comparisons "
-        f"(commit={comp_data['host_metadata']['git_commit']}, binary_sha256={comp_data['host_metadata'].get('binary_sha256', '')[:16]}...): "
+        f"(commit={comp_data['host_metadata']['git_commit']}, rustc={rustc_summary}, binary_sha256={comp_data['host_metadata'].get('binary_sha256', '')[:16]}...): "
         f"LEADING={totals['leading']}, FasterPrimary(Sec>10%)={totals['faster_primary_sec_gt_10']}, "
         f"GAP={totals['gap']}; Condition 2 parity within ±5%: {summary['within_5pct']}/80 "
         f"(within ±9%: {summary['within_9pct']}/80)"
@@ -925,6 +944,7 @@ def main() -> int:
         json.dumps(
             {
                 "git_commit": comp_data["host_metadata"]["git_commit"],
+                "rustc_vv": comp_data["host_metadata"]["rustc_vv"],
                 "binary_sha256": comp_data["host_metadata"].get("binary_sha256", ""),
                 "num_benchmarks": len(comp_data["benchmarks"]),
                 "num_competitor_configs": len(comp_data["competitor_configs"]),

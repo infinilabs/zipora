@@ -99,6 +99,18 @@ def load_baselines() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     return core, comp, e2e
 
 
+def format_rustc_summary(hm: dict[str, Any]) -> str:
+    raw = str(hm.get("rustc_vv", "") or "").strip()
+    assert raw.startswith("rustc "), f"missing or invalid host_metadata.rustc_vv: {raw!r}"
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    ver = lines[0]
+    llvm = next((ln for ln in lines if ln.startswith("LLVM version:")), "")
+    if llvm:
+        llvm_ver = llvm.split(":", 1)[1].strip()
+        return f"{ver}, LLVM {llvm_ver}"
+    return ver
+
+
 def format_secondary(metric: str, val: float) -> str:
     if metric == "total_space_pct_of_raw":
         return f"{val:.2f}% of raw"
@@ -345,11 +357,18 @@ def generate_perf_section(
     ]
 
     host_meta = core["host_metadata"]
+    rustc_summary = format_rustc_summary(host_meta)
+    assert host_meta.get("rustc_vv") == comp["host_metadata"].get("rustc_vv"), (
+        "core_bench and competitor_bench host_metadata.rustc_vv must match"
+    )
+    assert host_meta.get("rustc_vv") == e2e["host_metadata"].get("rustc_vv"), (
+        "core_bench and e2e_search host_metadata.rustc_vv must match"
+    )
     lines = [
         BEGIN_MARKER,
         f"Measured on reference host `{host_meta['host']}` ({host_meta['cpu_model']}, "
         f"{host_meta['logical_cores']} logical cores, pinned core {host_meta['pinned_core']}, "
-        f"`THP-off` via `PR_SET_THP_DISABLE`, `{host_meta['rustflags']}`).",
+        f"`{rustc_summary}`, `THP-off` via `PR_SET_THP_DISABLE`, `{host_meta['rustflags']}`).",
         f"Across all **{total_pairs}** head-to-head comparisons in [`docs/review/e2_e3.md`](docs/review/e2_e3.md) "
         f"and [`docs/review/e4.md`](docs/review/e4.md), Zipora is **`LEADING` on {leading_count}/{total_pairs}** "
         f"(primary within `-3.0%` and secondary space `<= +10.0%`) and **faster or tied on primary on "
