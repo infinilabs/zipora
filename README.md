@@ -28,13 +28,13 @@ High-performance Rust data structures and compression algorithms with memory saf
 
 ```toml
 [dependencies]
-zipora = "5.1.0"
+zipora = "5.1.1"
 
 # With C FFI bindings
-zipora = { version = "5.1.0", features = ["ffi"] }
+zipora = { version = "5.1.1", features = ["ffi"] }
 
 # AVX-512
-zipora = { version = "5.1.0", features = ["avx512"] }
+zipora = { version = "5.1.1", features = ["avx512"] }
 ```
 
 ### Basic Usage
