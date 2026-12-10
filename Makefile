@@ -496,7 +496,7 @@ miri_weak:
 		concurrency::work_stealing::tests::test_c10_ws5_steal_takes_single_queued_stealable_task \
 		concurrency::pipeline::tests::test_s25_r7_multithreaded_execute_stream_payload_writes_and_concurrent_stage_stats
 	@echo "=== B2.2: AArch64 (aarch64-unknown-linux-gnu) clippy gate (compiled only; never executed) ==="
-	RUSTFLAGS="" $(CARGO) clippy --locked --target aarch64-unknown-linux-gnu \
+	RUSTFLAGS="" $(CARGO) +stable clippy --locked --target aarch64-unknown-linux-gnu \
 		--no-default-features --features simd,mmap,serde,lz4,async,ffi,avx512 --lib -- -D warnings
 
 # =============================================================================

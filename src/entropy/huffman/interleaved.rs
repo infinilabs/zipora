@@ -1125,8 +1125,15 @@ impl ContextualHuffmanEncoder {
     /// This replaces the slow HashMap<(u16, u8), HuffmanSymbol> lookup with
     /// direct array indexing, enabling better ILP when batching operations.
     fn build_fast_symbol_table_inner(&self) -> FastSymbolTable {
-        // Allocate 257 * 256 * 8 = ~526KB table
-        let mut table: FastSymbolTable = Box::new([[HuffmanEncSymbol::default(); 256]; 257]);
+        // Allocate 257 * 256 * 8 = ~526KB table directly on the heap (avoiding a
+        // ~526KB stack temporary in unoptimized builds).
+        let mut table: FastSymbolTable = match vec![[HuffmanEncSymbol::default(); 256]; 257]
+            .into_boxed_slice()
+            .try_into()
+        {
+            Ok(t) => t,
+            Err(_) => unreachable!("exactly 257 rows"),
+        };
 
         // For each context, build codes for all symbols
         for context in 0..=256usize {
