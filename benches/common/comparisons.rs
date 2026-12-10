@@ -104,7 +104,7 @@ const COMPETITOR_SPECS: &[CompetitorSpec] = &[
     (
         "radix_trie",
         "radix_trie",
-        "0.3.0",
+        "0.3.1",
         &[],
         "radix_trie::Trie::<&[u8], ()>::insert & Trie::get(&[u8])",
         "16-way nibble-compressed radix tree with boxed child pointers and Nibblet vectors; bytes/key includes node heap + key backing bytes",
@@ -115,12 +115,12 @@ const COMPETITOR_SPECS: &[CompetitorSpec] = &[
         "0.16.1",
         &["inline-more", "raw-entry", "equivalent"],
         "hashbrown::HashMap::<K, u64, ahash::RandomState>::with_capacity_and_hasher & insert / get",
-        "Google SwissTable (AVX2 16-way control byte group probing) with ahash v0.8.12",
+        "Google SwissTable (AVX2 16-way control byte group probing) with ahash v0.8.16",
     ),
     (
         "std::collections::HashMap",
         "std",
-        "1.97.1",
+        "1.100.1",
         &["SipHash13"],
         "std::collections::HashMap::<K, u64>::with_capacity & insert / get",
         "Standard library SwissTable (hashbrown backend) with default SipHash-1-3 RandomState",
@@ -144,7 +144,7 @@ const COMPETITOR_SPECS: &[CompetitorSpec] = &[
     (
         "std::alloc::System",
         "std",
-        "1.97.1",
+        "1.100.1",
         &["glibc_ptmalloc"],
         "<std::alloc::System as GlobalAlloc>::alloc / dealloc",
         "OS system allocator (glibc ptmalloc2 with per-thread tcache)",
@@ -152,7 +152,7 @@ const COMPETITOR_SPECS: &[CompetitorSpec] = &[
     (
         "zstd",
         "zstd",
-        "0.14.4",
+        "0.14.5",
         &["default"],
         "zstd::bulk::Compressor::new(level).compress(&[u8]) & zstd::bulk::Decompressor::new().decompress(&[u8], capacity)",
         "Whole-block LZ77 + FSE + 4-stream Huffman compressor at levels 1 and 3 with reused ZSTD_CCtx / ZSTD_DCtx (not an order-0 coder; raw huff0/FSE stages are benchmarked separately under zstd_huf0 and zstd_fse)",
@@ -160,7 +160,7 @@ const COMPETITOR_SPECS: &[CompetitorSpec] = &[
     (
         "zstd_huf0",
         "zstd-sys",
-        "2.1.3+zstd.1.5.7",
+        "2.2.0+zstd.1.6.0",
         &["bmi2"],
         "HUF_compress4X_repeat & HUF_decompress4X_hufOnly_wksp (HUF_flags_bmi2 = 1)",
         "Raw libzstd huff0 4-stream Order-0 Huffman entropy stage (table build + header + 4X stream encode/decode, no LZ77)",
@@ -168,7 +168,7 @@ const COMPETITOR_SPECS: &[CompetitorSpec] = &[
     (
         "zstd_fse",
         "zstd-sys",
-        "2.1.3+zstd.1.5.7",
+        "2.2.0+zstd.1.6.0",
         &["bmi2"],
         "HIST_count_wksp + FSE_normalizeCount + FSE_writeNCount + FSE_buildCTable_wksp + FSE_compress_usingCTable & FSE_decompress_wksp_bmi2",
         "Raw libzstd FSE (Finite State Entropy / tANS) Order-0 entropy stage (table build + header + stream encode/decode, no LZ77)",
@@ -216,7 +216,7 @@ const COMPETITOR_SPECS: &[CompetitorSpec] = &[
     (
         "voracious_radix_sort",
         "voracious_radix_sort",
-        "1.2.0",
+        "1.2.2",
         &[],
         "<[T] as voracious_radix_sort::RadixSort>::voracious_sort",
         "Single-threaded hybrid MSD/Ska/LSD radix sort over u32, u64, and Radixable<u64> (u64, u64) pairs",
@@ -232,7 +232,7 @@ const COMPETITOR_SPECS: &[CompetitorSpec] = &[
     (
         "std::slice::sort_unstable",
         "std",
-        "1.97.1",
+        "1.100.1",
         &["ipnsort"],
         "<[T]>::sort_unstable & <[T]>::sort_unstable_by_key",
         "Standard library in-place pattern-defeating quicksort (ipnsort)",
@@ -272,7 +272,7 @@ const COMPETITOR_SPECS: &[CompetitorSpec] = &[
     (
         "memchr",
         "memchr",
-        "2.8.3",
+        "2.8.4",
         &["std"],
         "memchr::memchr(u8, &[u8]), memchr::memmem::find(&[u8], &[u8]), & memchr::memmem::Finder::find(&[u8])",
         "BurntSushi AVX2/SSE2 vectorized byte and substring search",
