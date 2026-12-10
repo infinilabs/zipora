@@ -9,9 +9,14 @@ pub const ENTROPY_BLOCK_SOURCE: &str = "synthetic_enwik8_like_64kib (determinist
 
 pub mod affinity;
 pub mod binary_meta;
+pub mod comparisons;
 pub mod datasets;
 pub mod harness;
+#[cfg(feature = "zstd")]
+pub mod zstd_raw;
 
 pub use affinity::*;
+#[allow(unused_imports)]
+pub use comparisons::*;
 pub use datasets::*;
 pub use harness::*;

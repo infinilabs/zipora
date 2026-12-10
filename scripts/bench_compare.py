@@ -284,7 +284,7 @@ def run_isolated_retry(
         env["ZIPORA_BENCH_GIT_COMMIT"] = str(host_metadata["git_commit"])
 
     cmd = [str(compiled_bin), "--output", str(retry_out)]
-    if suite in ("core_bench", "competitor_bench") and bench_names:
+    if suite in ("core_bench", "competitor_bench", "v52_bench") and bench_names:
         cmd.extend(["--filter", filter_arg])
 
     proc = subprocess.run(cmd, env=env, check=False)
@@ -463,7 +463,7 @@ def compare_benchmarks(
             )
 
         host_name = str(base_hm.get("host") or detect_short_host()).strip()
-        if suite_name != "core_bench":
+        if suite_name not in ("core_bench", "v52_bench"):
             core_base_path = (
                 Path("benches") / "baselines" / host_name / "core_bench.json"
             )
@@ -892,7 +892,10 @@ def main() -> int:
             for msg in failures:
                 print(f"  * {msg}", flush=True)
 
-            if args.suite in ("core_bench", "competitor_bench") and regressed_names:
+            if (
+                args.suite in ("core_bench", "competitor_bench", "v52_bench")
+                and regressed_names
+            ):
                 # Re-run each failing benchmark in an isolated process so each
                 # fits inside a short quiet host window with a clean heap.
                 batch_size = 1 if len(regressed_names) <= 20 else 2

@@ -414,6 +414,7 @@ fn test_s51_r2_baseline_per_row_provenance_and_unrestamped_headers() {
     for rel in [
         "benches/common/harness.rs",
         "benches/common/datasets.rs",
+        "benches/common/comparisons.rs",
         "benches/competitors/comparisons.rs",
         "benches/e2e_search_bench.rs",
         "scripts/bench_compare.py",
@@ -1021,6 +1022,240 @@ fn test_s54_r1_provenance_across_checkouts_dirty_trees_and_retries_not_disabled(
         !retry_out.status.success(),
         "S54-R1: bench_compare.py must still fail after retries when provenance is invalid"
     );
+
+    // 6. Paired v52_bench provenance decoupling check (Option A):
+    //    (a) v52_bench passes when its baseline git_commit is newer than core_bench.json's
+    //        while standalone provenance (lock hash, rustflags, rustc_vv, binary_sha256) holds;
+    //    (b) competitor_bench STILL fails when its baseline git_commit diverges from core_bench.json's;
+    //    (c) v52_bench STILL fails when its own standalone cargo_lock_sha256 is corrupted.
+    {
+        struct RemoveDirGuard(std::path::PathBuf);
+        impl Drop for RemoveDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let clone_dir = manifest_dir
+            .join("target")
+            .join(format!("v52_prov_clone_{pid}"));
+        let _guard = RemoveDirGuard(clone_dir.clone());
+        if clone_dir.exists() {
+            std::fs::remove_dir_all(&clone_dir).expect("clean v52_prov_clone");
+        }
+        assert!(
+            Command::new("git")
+                .args(["clone", "--quiet", "--no-hardlinks"])
+                .arg(manifest_dir)
+                .arg(&clone_dir)
+                .status()
+                .expect("git clone")
+                .success()
+        );
+        std::fs::copy(
+            manifest_dir.join("scripts/bench_compare.py"),
+            clone_dir.join("scripts/bench_compare.py"),
+        )
+        .expect("copy bench_compare.py into v52_prov_clone");
+        for (k, v) in [("user.name", "V52 Test"), ("user.email", "v52@example.com")] {
+            assert!(
+                Command::new("git")
+                    .args(["config", k, v])
+                    .current_dir(&clone_dir)
+                    .status()
+                    .expect("git config")
+                    .success()
+            );
+        }
+        let lib_rs = clone_dir.join("src/lib.rs");
+        let mut lib_text = std::fs::read_to_string(&lib_rs).expect("read clone src/lib.rs");
+        lib_text.push_str("\n// v52_bench provenance decoupling test commit\n");
+        std::fs::write(&lib_rs, &lib_text).expect("write clone src/lib.rs");
+        assert!(
+            Command::new("git")
+                .args(["add", "src/lib.rs"])
+                .current_dir(&clone_dir)
+                .status()
+                .expect("git add")
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "test: newer commit for v52_bench",
+                ])
+                .current_dir(&clone_dir)
+                .status()
+                .expect("git commit")
+                .success()
+        );
+        let newer_commit = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "--short=7", "HEAD"])
+                .current_dir(&clone_dir)
+                .output()
+                .expect("git rev-parse")
+                .stdout,
+        )
+        .expect("utf8 rev")
+        .trim()
+        .to_string();
+
+        let disk_lock_sha = String::from_utf8(
+            Command::new("python3")
+                .args([
+                    "-c",
+                    &format!(
+                        "import hashlib, pathlib; print(hashlib.sha256(pathlib.Path(r'{}').read_bytes()).hexdigest())",
+                        clone_dir.join("Cargo.lock").display()
+                    ),
+                ])
+                .output()
+                .expect("hash Cargo.lock")
+                .stdout,
+        )
+        .expect("utf8 lock sha")
+        .trim()
+        .to_string();
+
+        let deps_dir = clone_dir.join("target/release/deps");
+        std::fs::create_dir_all(&deps_dir).expect("create clone deps dir");
+        let make_fake_bin = |prefix: &str| -> (std::path::PathBuf, String) {
+            let p = deps_dir.join(format!("{prefix}-0123456789abcdef"));
+            std::fs::write(&p, b"#!/bin/sh\nexit 0\n").expect("write fake bin");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake bin");
+            let sha = String::from_utf8(
+                Command::new("python3")
+                    .args([
+                        "-c",
+                        &format!(
+                            "import hashlib, pathlib; print(hashlib.sha256(pathlib.Path(r'{}').read_bytes()).hexdigest())",
+                            p.display()
+                        ),
+                    ])
+                    .output()
+                    .expect("hash fake bin")
+                    .stdout,
+            )
+            .expect("utf8 bin sha")
+            .trim()
+            .to_string();
+            (p, sha)
+        };
+
+        let make_suite_doc = |suite: &str, bin_path: &std::path::Path, bin_sha: &str| {
+            let mut doc = serde_json::json!({
+                "suite": suite,
+                "tier": "spec",
+                "seed": 1u64,
+                "entropy_block_source": "synthetic",
+                "host_metadata": core_doc["host_metadata"].clone(),
+                "competitor_configs": {},
+                "dataset_sizes": {},
+                "space_metrics": {},
+                "same_run_comparisons": [],
+                "benchmarks": [core_doc["benchmarks"][0].clone()],
+            });
+            doc["host_metadata"]["git_commit"] = serde_json::Value::String(newer_commit.clone());
+            doc["host_metadata"]["cargo_lock_sha256"] =
+                serde_json::Value::String(disk_lock_sha.clone());
+            doc["host_metadata"]["binary_path"] =
+                serde_json::Value::String(bin_path.to_string_lossy().into_owned());
+            doc["host_metadata"]["binary_sha256"] = serde_json::Value::String(bin_sha.to_string());
+            doc
+        };
+
+        // (a) Positive: v52_bench passes with newer_commit != core_bench.json git_commit.
+        let (v52_bin, v52_sha) = make_fake_bin("v52_bench");
+        let v52_doc = make_suite_doc("v52_bench", &v52_bin, &v52_sha);
+        let v52_base = clone_dir.join("target/v52_base.json");
+        let v52_curr = clone_dir.join("target/v52_curr.json");
+        std::fs::write(&v52_base, serde_json::to_string(&v52_doc).unwrap()).unwrap();
+        std::fs::write(&v52_curr, serde_json::to_string(&v52_doc).unwrap()).unwrap();
+        let v52_out = Command::new("python3")
+            .arg(clone_dir.join("scripts/bench_compare.py"))
+            .args(["--suite", "v52_bench", "--baseline"])
+            .arg(&v52_base)
+            .arg("--current")
+            .arg(&v52_curr)
+            .current_dir(&clone_dir)
+            .output()
+            .expect("run bench_compare.py for v52_bench");
+        let v52_stdout = String::from_utf8_lossy(&v52_out.stdout);
+        let v52_stderr = String::from_utf8_lossy(&v52_out.stderr);
+        assert!(
+            v52_out.status.success()
+                && v52_stdout
+                    .contains("PASS: all 1 benchmark(s) present and within regression thresholds"),
+            "Option A: v52_bench must pass with newer git_commit:\nstdout:\n{v52_stdout}\nstderr:\n{v52_stderr}"
+        );
+
+        // (b) Negative: competitor_bench MUST still fail when its git_commit diverges from core_bench.
+        let (comp_bin, comp_sha) = make_fake_bin("competitor_bench");
+        let comp_div_doc = make_suite_doc("competitor_bench", &comp_bin, &comp_sha);
+        let comp_div_base = clone_dir.join("target/comp_div_base.json");
+        let comp_div_curr = clone_dir.join("target/comp_div_curr.json");
+        std::fs::write(
+            &comp_div_base,
+            serde_json::to_string(&comp_div_doc).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &comp_div_curr,
+            serde_json::to_string(&comp_div_doc).unwrap(),
+        )
+        .unwrap();
+        let comp_div_out = Command::new("python3")
+            .arg(clone_dir.join("scripts/bench_compare.py"))
+            .args(["--suite", "competitor_bench", "--baseline"])
+            .arg(&comp_div_base)
+            .arg("--current")
+            .arg(&comp_div_curr)
+            .current_dir(&clone_dir)
+            .output()
+            .expect("run bench_compare.py for diverged competitor_bench");
+        let comp_div_combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&comp_div_out.stdout),
+            String::from_utf8_lossy(&comp_div_out.stderr)
+        );
+        assert!(
+            !comp_div_out.status.success()
+                && comp_div_combined.contains("competitor_bench provenance: baseline git_commit")
+                && comp_div_combined.contains("does not match core_bench git_commit"),
+            "Option A: diverged competitor_bench must still fail cross-suite check:\n{comp_div_combined}"
+        );
+
+        // (c) Negative: v52_bench MUST still fail when its own standalone cargo_lock_sha256 is corrupted.
+        let mut v52_bad_lock = v52_doc.clone();
+        v52_bad_lock["host_metadata"]["cargo_lock_sha256"] =
+            serde_json::Value::String("0".repeat(64));
+        std::fs::write(&v52_curr, serde_json::to_string(&v52_bad_lock).unwrap()).unwrap();
+        let v52_bad_out = Command::new("python3")
+            .arg(clone_dir.join("scripts/bench_compare.py"))
+            .args(["--suite", "v52_bench", "--baseline"])
+            .arg(&v52_base)
+            .arg("--current")
+            .arg(&v52_curr)
+            .current_dir(&clone_dir)
+            .output()
+            .expect("run bench_compare.py for v52_bench bad lock");
+        let v52_bad_combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&v52_bad_out.stdout),
+            String::from_utf8_lossy(&v52_bad_out.stderr)
+        );
+        assert!(
+            !v52_bad_out.status.success() && v52_bad_combined.contains("cargo_lock_sha256"),
+            "Option A: v52_bench must still enforce standalone cargo_lock_sha256:\n{v52_bad_combined}"
+        );
+    }
 }
 
 #[test]

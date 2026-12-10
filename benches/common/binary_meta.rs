@@ -173,8 +173,10 @@ pub fn detect_git_commit() -> String {
             "benches/core_bench.rs",
             "benches/competitor_bench.rs",
             "benches/e2e_search_bench.rs",
+            "benches/v52_bench.rs",
             "benches/common",
             "benches/competitors",
+            "benches/v52",
         ])
         .status()
         .map(|s| s.success())

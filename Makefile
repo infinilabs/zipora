@@ -10,7 +10,7 @@
 
 .PHONY: all build build_debug build_release
 .PHONY: test test_debug test_release test_simd_base64
-.PHONY: bench bench_all bench_core bench_competitors bench_smoke bench_e2e_search bench_compare bench_avx512 bench_fsa bench_io bench_serialization
+.PHONY: bench bench_all bench_core bench_competitors bench_v52 bench_smoke bench_e2e_search bench_compare bench_avx512 bench_fsa bench_io bench_serialization
 .PHONY: safety_tests miri_tests miri_full miri_pool miri_algorithms
 .PHONY: miri_cspp miri_core miri_simd miri_string miri_io miri_thread miri_ffi miri_c12 miri_scalar miri_weak miri_sync
 .PHONY: tsan_cspp tsan_pool tsan_concurrency
@@ -107,7 +107,7 @@ BENCH_RUSTFLAGS := -C target-cpu=haswell -C target-feature=+bmi2,+avx2,+popcnt -
 else
 BENCH_RUSTFLAGS := -C target-cpu=native -C codegen-units=1 -C llvm-args=-align-loops=32
 endif
-BENCH_GIT_COMMIT = $$(c=$$(git rev-parse --short=7 HEAD 2>/dev/null || echo unknown); git diff --quiet HEAD -- src Cargo.toml Cargo.lock benches/core_bench.rs benches/competitor_bench.rs benches/e2e_search_bench.rs benches/common benches/competitors 2>/dev/null || c="$$c-dirty"; echo "$$c")
+BENCH_GIT_COMMIT = $$(c=$$(git rev-parse --short=7 HEAD 2>/dev/null || echo unknown); git diff --quiet HEAD -- src Cargo.toml Cargo.lock benches/core_bench.rs benches/competitor_bench.rs benches/e2e_search_bench.rs benches/common benches/competitors benches/v52_bench.rs benches/v52 2>/dev/null || c="$$c-dirty"; echo "$$c")
 
 bench:
 	RUSTFLAGS="$(BENCH_RUSTFLAGS)" $(CARGO) bench
@@ -132,6 +132,10 @@ bench_core:
 bench_competitors:
 	RUSTFLAGS="$(BENCH_RUSTFLAGS)" ZIPORA_BENCH_GIT_COMMIT="$(BENCH_GIT_COMMIT)" $(CARGO) bench --locked --bench competitor_bench $(if $(UPDATE_BASELINE),-- --save-baseline,)
 	python3 scripts/bench_compare.py --suite competitor_bench $(if $(UPDATE_BASELINE),,--confirm-retries 5)
+
+bench_v52:
+	RUSTFLAGS="$(BENCH_RUSTFLAGS)" ZIPORA_BENCH_GIT_COMMIT="$(BENCH_GIT_COMMIT)" $(CARGO) bench --locked --bench v52_bench $(if $(UPDATE_BASELINE),-- --save-baseline,)
+	python3 scripts/bench_compare.py --suite v52_bench $(if $(UPDATE_BASELINE),,--confirm-retries 5)
 
 # Fast smoke tier of the core benchmark suite (~2s, reduced dataset sizes).
 bench_smoke:
