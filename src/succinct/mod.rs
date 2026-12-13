@@ -34,6 +34,7 @@ pub use rank_select::{
     // Rank9
     Rank9,
     RankSelect256,
+    RankSelect2048,
     RankSelectBuilder,
     RankSelectInterleaved256,
     // New rank/select variants

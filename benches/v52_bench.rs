@@ -59,7 +59,7 @@ fn main() {
         wait_for_quiet_host_and_repin(12_000, true);
     }
 
-    let records = Vec::with_capacity(64);
+    let mut records = Vec::with_capacity(64);
     let mut space_metrics = BTreeMap::new();
     let sizes = if smoke_mode {
         SuiteSizes::smoke()
@@ -68,10 +68,14 @@ fn main() {
     };
     let tier = if smoke_mode { "smoke" } else { "spec" };
     let cat_filter = std::env::var("ZIPORA_BENCH_CAT").ok();
-    let _run_cat = |cat: &str| -> bool { should_run_category(cat, cat_filter.as_deref()) };
+    let run_cat = |cat: &str| -> bool { should_run_category(cat, cat_filter.as_deref()) };
     let suite_start = Instant::now();
 
-    // Categories are wired in Tasks 1.1 (rank_select), 1.3 (int_codecs), and 1.4 (entropy).
+    if run_cat("rank_select") {
+        trim_allocator_arena();
+        bench_v52_rank_select(&mut records, &mut space_metrics, sizes);
+        maybe_repin_self_within_ccd();
+    }
 
     flush_prealloc_space_metrics(&mut space_metrics);
     let elapsed = suite_start.elapsed();
@@ -96,7 +100,7 @@ fn main() {
         seed: SEED_BASE,
         entropy_block_source: ENTROPY_BLOCK_SOURCE.to_string(),
         host_metadata: host_metadata.clone(),
-        competitor_configs: build_competitor_configs_for(&[]),
+        competitor_configs: build_competitor_configs_for(&["vers-vecs", "bitm"]),
         dataset_sizes: sizes.to_map(),
         space_metrics,
         same_run_comparisons,
@@ -113,7 +117,12 @@ fn main() {
     let latest_out = custom_out.unwrap_or(default_out);
     write_json(&latest_out, &report);
 
-    if save_baseline && !smoke_mode && !has_active_filter() && cat_filter.is_none() {
+    if save_baseline
+        && !smoke_mode
+        && !has_active_filter()
+        && cat_filter.is_none()
+        && !report.benchmarks.is_empty()
+    {
         let baseline_path = PathBuf::from(format!(
             "benches/baselines/{}/v52_bench.json",
             host_metadata.host

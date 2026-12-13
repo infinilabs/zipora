@@ -21,8 +21,8 @@ use zipora::succinct::elias_fano::{
     PartitionedEliasFano, PostingEncoding,
 };
 use zipora::succinct::rank_select::{
-    Rank9, RankSelectFewOne, RankSelectInterleaved256, RankSelectOps, RankSelectSE256,
-    RankSelectSE512_64, RankSelectSimple,
+    Rank9, RankSelect2048, RankSelectFewOne, RankSelectInterleaved256, RankSelectOps,
+    RankSelectSE256, RankSelectSE512_64, RankSelectSimple,
 };
 
 #[test]
@@ -399,6 +399,33 @@ fn test_e6_rank_select_space_overhead_percent_and_mem_size() {
         "RankSelectFewOne on 0.1% sparse 1 Mbit must have < 5% overhead, got {:.3}%",
         few.space_overhead_percent()
     );
+
+    // 7. RankSelect2048: 8-byte L2Entry per 2048-bit block (3.125%) + L1 + optional 4096-rate select caches (~3.93%).
+    let rs2048_rank_only = RankSelect2048::new_rank_only(BitVector::from_blocks(
+        (0..num_words)
+            .map(|i| 0x5555_5555_5555_5555u64 ^ ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+            .collect(),
+        total_bits,
+    ))
+    .unwrap();
+    assert!(
+        (3.1..=3.2).contains(&rs2048_rank_only.space_overhead_percent()),
+        "RankSelect2048 rank-only overhead on 1 Mbit must be in [3.1, 3.2], got {:.3}%",
+        rs2048_rank_only.space_overhead_percent()
+    );
+    let rs2048 = RankSelect2048::new(BitVector::from_blocks(
+        (0..num_words)
+            .map(|i| 0x5555_5555_5555_5555u64 ^ ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+            .collect(),
+        total_bits,
+    ))
+    .unwrap();
+    assert!(
+        (3.9..=4.0).contains(&rs2048.space_overhead_percent()),
+        "RankSelect2048 default overhead on 1 Mbit must be in [3.9, 4.0], got {:.3}%",
+        rs2048.space_overhead_percent()
+    );
+    assert!(rs2048.mem_size() > raw_bytes);
 }
 
 #[test]

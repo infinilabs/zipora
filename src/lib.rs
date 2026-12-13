@@ -161,6 +161,7 @@ pub use succinct::{
     DataProfile,
     PerformanceStats,
     RankSelect256,
+    RankSelect2048,
     RankSelectBuilder,
     RankSelectInterleaved256,
     // Advanced rank/select variants (Phase 7A)

@@ -122,6 +122,7 @@ pub use interleaved::RankSelectInterleaved256 as RankSelect256;
 
 // Core rank/select implementations
 pub mod builder;
+pub mod compact_2048; // rank_select_2048: compact <4% overhead 2048-bit-block rank/select
 pub mod config;
 pub mod few; // rank_select_few: sparse bitvector (stores only pivot positions)
 pub mod interleaved; // rank_select_il_256: interleaved 256-bit blocks
@@ -141,6 +142,7 @@ pub mod bmi2_acceleration;
 pub mod multidim_simd;
 
 // Re-export all rank/select implementations
+pub use compact_2048::RankSelect2048;
 pub use config::{
     AccessFrequency, CacheAlignment, CacheLevel, ConfigSummary, DataDensity, FeatureDetection,
     HardwareOptimizations, MemoryStrategy, MultiDimensionalConfig, PerformanceTuning,
