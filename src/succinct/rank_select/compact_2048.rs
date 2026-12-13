@@ -18,11 +18,28 @@ pub const DEFAULT_SAMPLE_RATE: usize = 4096;
 #[derive(Clone, Copy, Debug)]
 struct Block512([u64; 8]);
 
-#[repr(C)]
+/// Packed 8-byte L2 entry: low 32 bits hold `base` (ones relative to L1), high 32 bits hold
+/// `sub = s3 | (s2 << 11) | (s1 << 22)` (`s1 <= 512` in 10 bits, `s2 <= 1024` and `s3 <= 1536`
+/// in 11 bits each) so `rank1` extracts the sub-block offset branchlessly with zero LUT loads.
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug)]
-struct L2Entry {
-    base: u32,
-    sub: u32,
+struct L2Entry(u64);
+
+impl L2Entry {
+    #[inline(always)]
+    const fn new(base: u32, sub: u32) -> Self {
+        Self((base as u64) | ((sub as u64) << 32))
+    }
+
+    #[inline(always)]
+    const fn base(self) -> u32 {
+        self.0 as u32
+    }
+
+    #[inline(always)]
+    const fn sub(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -39,9 +56,6 @@ struct RankSelect2048Core<const L1_SHIFT: u32> {
     total_ones: usize,
     num_l2: usize,
 }
-
-const SUB_SHIFTS: [u32; 4] = [0, 0, 10, 21];
-const SUB_MASKS: [u32; 4] = [0, 0x3FF, 0x7FF, 0x7FF];
 
 impl<const L1_SHIFT: u32> RankSelect2048Core<L1_SHIFT> {
     fn with_options(
@@ -107,11 +121,8 @@ impl<const L1_SHIFT: u32> RankSelect2048Core<L1_SHIFT> {
             let s1 = c0;
             let s2 = s1 + c1;
             let s3 = s2 + c2;
-            let sub = s1 | (s2 << 10) | (s3 << 21);
-            l2.push(L2Entry {
-                base: rel_base as u32,
-                sub,
-            });
+            let sub = s3 | (s2 << 11) | (s1 << 22);
+            l2.push(L2Entry::new(rel_base as u32, sub));
 
             let new_total_ones = total_ones + (s3 + c3) as u64;
             if speed_select1 {
@@ -134,14 +145,11 @@ impl<const L1_SHIFT: u32> RankSelect2048Core<L1_SHIFT> {
         // Trailing sentinels preserving l2_rank1(num_l2) == total_ones with base <= max_rel_base.
         if num_l2.is_multiple_of(l2_per_l1) {
             l1.push(total_ones);
-            l2.push(L2Entry { base: 0, sub: 0 });
+            l2.push(L2Entry::new(0, 0));
         } else {
             let rel_base = total_ones - l1_base;
             assert!(rel_base <= max_rel_base);
-            l2.push(L2Entry {
-                base: rel_base as u32,
-                sub: 0,
-            });
+            l2.push(L2Entry::new(rel_base as u32, 0));
             l1.push(total_ones);
         }
 
@@ -174,7 +182,7 @@ impl<const L1_SHIFT: u32> RankSelect2048Core<L1_SHIFT> {
 
     #[inline(always)]
     fn l2_rank1(&self, l2_idx: usize) -> u64 {
-        self.l1[l2_idx >> (L1_SHIFT - 11)] + self.l2[l2_idx].base as u64
+        self.l1[l2_idx >> (L1_SHIFT - 11)] + self.l2[l2_idx].base() as u64
     }
 
     #[inline(always)]
@@ -192,28 +200,60 @@ impl<const L1_SHIFT: u32> RankSelect2048Core<L1_SHIFT> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn rank1(&self, pos: usize) -> usize {
         if pos >= self.len_bits {
             return self.total_ones;
         }
-        let l2_idx = pos >> 11;
-        let l1_idx = l2_idx >> (L1_SHIFT - 11);
+        // Issue the Block512 DRAM load early, then load L2 in one 64-bit read.
         let sb_idx = pos >> 9;
-        let sb_in_l2 = sb_idx & 3;
         let word_in_sb = (pos >> 6) & 7;
-        let bit_in_word = pos & 63;
-
-        let entry = self.l2[l2_idx];
-        let mut rank = (self.l1[l1_idx] as usize)
-            + (entry.base as usize)
-            + (((entry.sub >> SUB_SHIFTS[sb_in_l2]) & SUB_MASKS[sb_in_l2]) as usize);
-
         let words = &self.blocks[sb_idx].0;
-        for w in &words[..word_in_sb] {
-            rank += w.count_ones() as usize;
+        let mut rank = (words[word_in_sb] & ((1u64 << (pos & 63)) - 1)).count_ones() as usize;
+
+        let l2_idx = pos >> 11;
+        let raw = self.l2[l2_idx].0;
+        let l1_idx = l2_idx >> (L1_SHIFT - 11);
+        if l1_idx != 0 {
+            rank += self.l1[l1_idx] as usize;
         }
-        rank + (words[word_in_sb] & ((1u64 << bit_in_word) - 1)).count_ones() as usize
+        rank += (raw as u32) as usize;
+        // Branchless zero-LUT sub-block extract: sb_in_l2 == 0 shifts all 32 sub bits out (>> 33 >> 32).
+        rank += (((raw >> (11 * (!sb_idx & 3))) >> 32) & 0x7FF) as usize;
+
+        // Split at 4 words so `word_in_sb >= 4` vectorizes `words[0..4]` into a single 256-bit
+        // SIMD popcount (1 load + vector pipe) while `< 4` stays purely scalar (0..3 popcnts).
+        if word_in_sb < 4 {
+            if word_in_sb == 0 {
+                return rank;
+            }
+            rank += words[0].count_ones() as usize;
+            if word_in_sb == 1 {
+                return rank;
+            }
+            rank += words[1].count_ones() as usize;
+            if word_in_sb == 2 {
+                return rank;
+            }
+            return rank + words[2].count_ones() as usize;
+        }
+        let low4 = words[0].count_ones()
+            + words[1].count_ones()
+            + words[2].count_ones()
+            + words[3].count_ones();
+        rank += low4 as usize;
+        if word_in_sb == 4 {
+            return rank;
+        }
+        rank += words[4].count_ones() as usize;
+        if word_in_sb == 5 {
+            return rank;
+        }
+        rank += words[5].count_ones() as usize;
+        if word_in_sb == 6 {
+            return rank;
+        }
+        rank + words[6].count_ones() as usize
     }
 
     #[inline]
@@ -246,7 +286,7 @@ impl<const L1_SHIFT: u32> RankSelect2048Core<L1_SHIFT> {
             let l2_slice = &self.l2[lo..hi];
             let off = if l2_slice.len() <= 8 {
                 let mut i = 0usize;
-                while i + 1 < l2_slice.len() && (l2_slice[i + 1].base as u64) <= rel_target {
+                while i + 1 < l2_slice.len() && (l2_slice[i + 1].base() as u64) <= rel_target {
                     i += 1;
                 }
                 i
@@ -255,7 +295,7 @@ impl<const L1_SHIFT: u32> RankSelect2048Core<L1_SHIFT> {
                 let mut b = l2_slice.len();
                 while a + 1 < b {
                     let mid = a + ((b - a) >> 1);
-                    if (l2_slice[mid].base as u64) <= rel_target {
+                    if (l2_slice[mid].base() as u64) <= rel_target {
                         a = mid;
                     } else {
                         b = mid;
@@ -264,7 +304,7 @@ impl<const L1_SHIFT: u32> RankSelect2048Core<L1_SHIFT> {
                 a
             };
             let entry = l2_slice[off];
-            (lo + off, entry, (rel_target - entry.base as u64) as usize)
+            (lo + off, entry, (rel_target - entry.base() as u64) as usize)
         } else {
             if hi - lo <= 8 {
                 while lo + 1 < hi && self.l2_rank1(lo + 1) <= target {
@@ -281,13 +321,14 @@ impl<const L1_SHIFT: u32> RankSelect2048Core<L1_SHIFT> {
                 }
             }
             let entry = self.l2[lo];
-            let rank1_lo = self.l1[lo >> (L1_SHIFT - 11)] + entry.base as u64;
+            let rank1_lo = self.l1[lo >> (L1_SHIFT - 11)] + entry.base() as u64;
             (lo, entry, (target - rank1_lo) as usize)
         };
 
-        let s1 = (entry.sub & 0x3FF) as usize;
-        let s2 = ((entry.sub >> 10) & 0x7FF) as usize;
-        let s3 = ((entry.sub >> 21) & 0x7FF) as usize;
+        let sub = entry.sub();
+        let s1 = (sub >> 22) as usize;
+        let s2 = ((sub >> 11) & 0x7FF) as usize;
+        let s3 = (sub & 0x7FF) as usize;
         let (mut sb_in_l2, mut sb_base) = (0usize, 0usize);
         if rem >= s1 {
             sb_in_l2 = 1;
@@ -354,7 +395,7 @@ impl<const L1_SHIFT: u32> RankSelect2048Core<L1_SHIFT> {
                 let mut i = 0usize;
                 while i + 1 < l2_slice.len()
                     && (base_bits_minus_l1 + (((i + 1) as u64) << 11))
-                        - (l2_slice[i + 1].base as u64)
+                        - (l2_slice[i + 1].base() as u64)
                         <= target
                 {
                     i += 1;
@@ -366,7 +407,7 @@ impl<const L1_SHIFT: u32> RankSelect2048Core<L1_SHIFT> {
                 while a + 1 < b {
                     let mid = a + ((b - a) >> 1);
                     let z_mid =
-                        (base_bits_minus_l1 + ((mid as u64) << 11)) - (l2_slice[mid].base as u64);
+                        (base_bits_minus_l1 + ((mid as u64) << 11)) - (l2_slice[mid].base() as u64);
                     if z_mid <= target {
                         a = mid;
                     } else {
@@ -376,7 +417,7 @@ impl<const L1_SHIFT: u32> RankSelect2048Core<L1_SHIFT> {
                 a
             };
             let entry = l2_slice[off];
-            let z_lo = (base_bits_minus_l1 + ((off as u64) << 11)) - (entry.base as u64);
+            let z_lo = (base_bits_minus_l1 + ((off as u64) << 11)) - (entry.base() as u64);
             (lo + off, entry, (target - z_lo) as usize)
         } else {
             if hi - lo <= 8 {
@@ -394,14 +435,15 @@ impl<const L1_SHIFT: u32> RankSelect2048Core<L1_SHIFT> {
                 }
             }
             let entry = self.l2[lo];
-            let rank1_lo = self.l1[lo >> (L1_SHIFT - 11)] + entry.base as u64;
+            let rank1_lo = self.l1[lo >> (L1_SHIFT - 11)] + entry.base() as u64;
             let rem = (target - (((lo as u64) << 11) - rank1_lo)) as usize;
             (lo, entry, rem)
         };
 
-        let z1 = 512 - (entry.sub & 0x3FF) as usize;
-        let z2 = 1024 - ((entry.sub >> 10) & 0x7FF) as usize;
-        let z3 = 1536 - ((entry.sub >> 21) & 0x7FF) as usize;
+        let sub = entry.sub();
+        let z1 = 512 - (sub >> 22) as usize;
+        let z2 = 1024 - ((sub >> 11) & 0x7FF) as usize;
+        let z3 = 1536 - (sub & 0x7FF) as usize;
         let (mut sb_in_l2, mut sb_base) = (0usize, 0usize);
         if rem >= z1 {
             sb_in_l2 = 1;
