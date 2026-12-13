@@ -19,6 +19,8 @@ Every persisted binary format in `zipora` obeys two mandatory invariants:
 | 6 | `VarInt` (`LEB128` / `ZigZag`) | `src/io/var_int.rs`, `src/io/var_int_variants.rs` | Self-delimiting (`0x80` MSB continuation bit) | `1` | Little-endian 7-bit groups (`u32`/`u64`), ZigZag `(n << 1) ^ (n >> 63)` for signed | `1–5 B` (`u32`) / `1–10 B` (`u64`) |
 | 7 | `MmapVecHeader` (`MMAP_VEC`) | `src/memory/mmap_vec.rs` | `0x4D4D_4150_5F56_4543` (`u64` LE `@0..8`, bytes `b"CEV_PAMM"`) | `2` (`u16` LE `@8..10`) | `0x0011` (`u16` LE `@10..12`: bit 0 = LE, bit 4 = 64-bit header field width) | `80 B` (padded to `align_of::<T>()`) |
 | 8 | `ZReorderMap` | `src/blob_store/reorder_map.rs` | `sign` validated in `{-1i64, 1i64}` (`@8..16`) | `1` | `[size: u64 LE @0..8][sign: i64 LE @8..16]` + 5-byte 40-bit `(base << 1) \| is_single` + optional unsigned `var_uint` run-length stream | `16 B` |
+| 9 | `Huffman4x` (`ZH4X`) | `src/entropy/huffman_4x.rs` | `"ZH4X"` (`@0..4`) | `1` (`u8` `@4`) | `flags` (`@5`, bits `0..2`: `0`=empty, `1`=RLE, `2`=raw, `3`=4-stream Huffman; bits `2..8`=0) | `10 B` (+ mode-3 table & `3 × u32 LE` stream lengths) |
+| 10 | `Tans` (`ZTNS`) | `src/entropy/tans.rs` | `"ZTNS"` (`@0..4`) | `1` (`u8` `@4`) | `flags` (`@5`, bits `0..2`: `0`=empty, `1`=RLE, `2`=raw, `3`=4-state `table_log=11` tANS; bits `2..8`=0) | `10 B` (+ mode-3 32 B bitmap, 12-bit counts, `4 × u16 LE` states) |
 
 ---
 
@@ -159,6 +161,41 @@ Element payload starts at `data_offset::<T>() = 80.div_ceil(align_of::<T>().max(
 | `8..16` | 8 B | `i64` LE | `sign` | `sign.to_le_bytes()` (`1i64` for ascending runs or `-1i64` for descending runs) |
 | `16..` (per entry) | 5 B | `[u8; 5]` (`u40` LE) | `encoded` | Low 5 bytes of `((base_value as u64) << 1) \| (is_single as u64)` in little-endian (`base_value <= 0x7F_FFFF_FFFF`); bit 0 (`is_single`) = `1` for `seq_length == 1`, `0` for `seq_length > 1` |
 | Immediately after `encoded` when `is_single == 0` | `1..=10 B` | `var_uint` (`LEB128` `u64`) | `seq_length` | Unsigned `LEB128` (`read_var_uint` / `write_var_uint`) encoding `seq_length` (`1 <= seq_length <= remaining_elements`), yielding `seq_length` values stepping by `sign`. Stream terminates without an EOF sentinel once `size` total elements have been decoded |
+
+---
+
+### 2.9 `Huffman4x` (`ZH4X` v1, 10 B Common Header + 4-Stream Canonical Huffman)
+**Source**: [`src/entropy/huffman_4x.rs`](../src/entropy/huffman_4x.rs) (`Huffman4xWorkspace::{compress_into, decompress_into}`)
+
+| Offset | Size | Type | Field | Exact Encoding |
+|--------|------|------|-------|----------------|
+| `0..4` | 4 B | `[u8; 4]` | `magic` | `b"ZH4X"` |
+| `4..5` | 1 B | `u8` | `version` | `1` |
+| `5..6` | 1 B | `u8` | `flags` | Bits `0..2`: `0` = empty, `1` = RLE, `2` = raw passthrough, `3` = 4-stream Huffman; bits `2..8` must be `0` |
+| `6..10` | 4 B | `u32` LE | `original_len` | Uncompressed byte length (max block size `64 MiB` on compress and default decompress) |
+| `10..` (mode `1`) | 1 B | `u8` | `rle_symbol` | Repeated byte (`original_len >= 1`, no trailing bytes) |
+| `10..` (mode `2`) | `original_len` B | `[u8]` | `raw_payload` | Uncompressed bytes verbatim |
+| `10..12` (mode `3`) | 2 B | `[u8; 2]` | `max_bits`, `max_symbol` | `max_bits ∈ 1..=11`, `max_symbol ∈ 0..=255` (`original_len >= 4`) |
+| `12..` (mode `3`) | `(max_symbol + 1).div_ceil(2)` B | nibbles | `packed_lens` | Low nibble = even symbol, high nibble = odd symbol (unused final high nibble must be `0`); Kraft sum `== 1 << max_bits` |
+| Next `12 B` (mode `3`) | 12 B | `[u32 LE; 3]` | `stream_lens[0..3]` | Byte lengths of streams `0..3` (each `>= 1`; `s3_len` derived and checked `>= 1`) |
+| Remaining (mode `3`) | `s0+s1+s2+s3` B | 4 bitstreams | `streams[0..4]` | 4 backward canonical bitstreams with MSB sentinel `1` bit; quarter split `q = original_len / 4` (streams `0..3` decode `q`, stream `3` decodes `original_len - 3*q`). Pre-allocation check: `original_len <= total_stream_bits`. |
+
+---
+
+### 2.10 `Tans` (`ZTNS` v1, 10 B Common Header + 4-State `table_log = 11` tANS)
+**Source**: [`src/entropy/tans.rs`](../src/entropy/tans.rs) (`TansWorkspace::{compress_into, decompress_into}`)
+
+| Offset | Size | Type | Field | Exact Encoding |
+|--------|------|------|-------|----------------|
+| `0..4` | 4 B | `[u8; 4]` | `magic` | `b"ZTNS"` |
+| `4..5` | 1 B | `u8` | `version` | `1` |
+| `5..6` | 1 B | `u8` | `flags` | Bits `0..2`: `0` = empty, `1` = RLE, `2` = raw passthrough, `3` = 4-state `table_log = 11` tANS; bits `2..8` must be `0` |
+| `6..10` | 4 B | `u32` LE | `original_len` | Uncompressed byte length (max block size `64 MiB` on compress and default decompress) |
+| `10..` (mode `1`/`2`) | `1 B` / `original_len B` | `[u8]` | `rle`/`raw` | Identical to `ZH4X` modes `1`/`2` |
+| `10..42` (mode `3`) | 32 B | `[u8; 32]` | `presence_bitmap` | Bit `s & 7` of byte `s >> 3` = `1` iff symbol `s` is present (`>= 2` symbols, `original_len >= 4`) |
+| Next `(k*12).div_ceil(8) B` | packed 12-bit | `[u12; k]` | `norm_counts` | Pairs `(a, b)` packed into 3 B (`[a & 0xFF, (a>>8 & 0xF) \| (b & 0xF)<<4, b>>4]`; odd tail 2 B with high nibble `0`); each `1..2048`, sum `== 2048` |
+| Next `8 B` (mode `3`) | 8 B | `[u16 LE; 4]` | `initial_states` | 4 initial states, each `< 2048` |
+| Remaining (mode `3`) | `>= 1 B` | bitstream | `bitstream` | Single shared backward bitstream with MSB sentinel `1` bit. Ascending-slot `DTable` (`step = 1283`) guarantees `new_state < s` on every `0`-bit step. Pre-allocation check: `original_len <= stream_bits + 4` when `max_freq <= 1024`, else `original_len <= (stream_bits + 4) * 2048`. |
 
 ---
 

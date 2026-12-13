@@ -610,6 +610,8 @@ fn test_b2_1_fuzz_seed_corpora_and_structure_aware_targets() {
         "fuzz_hybrid_posting_list",
         "fuzz_double_array_trie_map",
         "fuzz_blob_store_roundtrip",
+        "fuzz_huffman4x_decode",
+        "fuzz_tans_decode",
     ];
 
     let makefile = std::fs::read_to_string(root.join("Makefile")).unwrap();
@@ -766,6 +768,26 @@ fn test_b2_1_fuzz_seed_corpora_and_structure_aware_targets() {
             .expect("fuzz_fse_decompress seed must pass header check and decompress");
         assert_eq!(decoded, fse_msg);
     }
+
+    let h4x_seed_input = b"zipora-huffman4x-seed-aaabbbccddeeffgg-aaabbbccddeeffgg".repeat(4);
+    let h4x_seed = write_or_load_seed(
+        "fuzz_huffman4x_decode",
+        Some(zipora::entropy::huffman4x_compress(&h4x_seed_input).unwrap()),
+    );
+    assert_eq!(
+        zipora::entropy::huffman4x_decompress(&h4x_seed).unwrap(),
+        h4x_seed_input
+    );
+
+    let tans_seed_input = b"zipora-tans-seed-aaabbbccddeeffgg-aaabbbccddeeffgg".repeat(4);
+    let tans_seed = write_or_load_seed(
+        "fuzz_tans_decode",
+        Some(zipora::entropy::tans_compress(&tans_seed_input).unwrap()),
+    );
+    assert_eq!(
+        zipora::entropy::tans_decompress(&tans_seed).unwrap(),
+        tans_seed_input
+    );
 
     // 7. fuzz_double_array_trie: 0xFF-delimited keys
     let dat_seed = b"alpha\xffbeta\xffgamma\xffdelta".to_vec();
@@ -1536,4 +1558,70 @@ for label, snippet in [
             );
         }
     }
+}
+
+#[test]
+fn test_golden_zh4x_v1_and_ztns_v1_wire_headers_and_determinism() {
+    use zipora::entropy::{
+        HUFFMAN4X_MAGIC, HUFFMAN4X_VERSION, TANS_MAGIC, TANS_VERSION, huffman4x_compress,
+        huffman4x_decompress, tans_compress, tans_decompress,
+    };
+
+    const EXPECTED_ZH4X_BYTES: &[u8] = &[
+        90, 72, 52, 88, 1, 3, 0, 2, 0, 0, 3, 103, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 48, 50, 51, 51, 46, 0, 0, 0, 46, 0, 0, 0, 46, 0, 0, 0, 191, 221, 146, 27, 32, 233,
+        183, 91, 114, 3, 36, 253, 118, 75, 110, 128, 164, 223, 110, 201, 13, 144, 244, 219, 45,
+        185, 1, 146, 126, 187, 37, 55, 64, 210, 111, 183, 228, 6, 72, 250, 237, 150, 220, 0, 73, 1,
+        191, 221, 146, 27, 32, 233, 183, 91, 114, 3, 36, 253, 118, 75, 110, 128, 164, 223, 110,
+        201, 13, 144, 244, 219, 45, 185, 1, 146, 126, 187, 37, 55, 64, 210, 111, 183, 228, 6, 72,
+        250, 237, 150, 220, 0, 73, 1, 191, 221, 146, 27, 32, 233, 183, 91, 114, 3, 36, 253, 118,
+        75, 110, 128, 164, 223, 110, 201, 13, 144, 244, 219, 45, 185, 1, 146, 126, 187, 37, 55, 64,
+        210, 111, 183, 228, 6, 72, 250, 237, 150, 220, 0, 73, 1, 191, 221, 146, 27, 32, 233, 183,
+        91, 114, 3, 36, 253, 118, 75, 110, 128, 164, 223, 110, 201, 13, 144, 244, 219, 45, 185, 1,
+        146, 126, 187, 37, 55, 64, 210, 111, 183, 228, 6, 72, 250, 237, 150, 220, 0, 73, 1,
+    ];
+    const EXPECTED_ZTNS_BYTES: &[u8] = &[
+        90, 84, 78, 83, 1, 3, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 254, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 1, 24, 0, 1, 16, 0, 1, 16, 0, 1, 197, 4,
+        197, 4, 123, 0, 146, 2, 63, 153, 148, 234, 64, 146, 109, 251, 63, 200, 45, 240, 39, 73, 11,
+        75, 203, 254, 126, 81, 2, 2, 73, 210, 170, 45, 57, 210, 187, 229, 96, 137, 12, 108, 36, 95,
+        166, 46, 137, 183, 201, 175, 130, 213, 210, 127, 145, 28, 196, 173, 246, 143, 197, 38, 29,
+        224, 39, 136, 166, 164, 74, 211, 70, 67, 73, 92, 224, 39, 147, 178, 170, 147, 99, 123, 255,
+        1, 105, 123, 253, 89, 82, 194, 213, 214, 255, 81, 149, 224, 64, 152, 180, 234, 165, 86,
+        242, 55, 4, 82, 194, 3, 34, 233, 22, 107, 74, 94, 109, 246, 139, 192, 183, 229, 111, 39, 0,
+        104, 27, 253, 90, 249, 137, 1, 240, 137, 163, 40, 9, 210, 184, 177, 208, 19, 24, 40, 200,
+        167, 170, 42, 228, 218, 242, 191, 1, 216, 38, 191, 154, 204, 208, 180, 238, 143, 87, 37,
+        48, 144, 37, 186, 58, 201, 149, 254, 45, 1, 155, 80, 128, 76, 26, 69, 10, 147, 94, 11, 254,
+        44, 4,
+    ];
+
+    let sample = b"aaabbbccddeeffgg".repeat(32); // 512 B => compresses cleanly into mode 3 for both ZH4X and ZTNS
+    let h4x_a = huffman4x_compress(&sample).unwrap();
+    let h4x_b = huffman4x_compress(&sample).unwrap();
+    assert_eq!(h4x_a, h4x_b, "ZH4X v1 encoding must be deterministic");
+    assert_eq!(&h4x_a[0..4], &HUFFMAN4X_MAGIC);
+    assert_eq!(h4x_a[4], HUFFMAN4X_VERSION);
+    assert_eq!(h4x_a[5], 3); // mode 3 (4-stream Huffman)
+    assert_eq!(&h4x_a[6..10], &(sample.len() as u32).to_le_bytes());
+    assert_eq!(
+        h4x_a.as_slice(),
+        EXPECTED_ZH4X_BYTES,
+        "ZH4X v1 golden bytes drifted"
+    );
+    assert_eq!(huffman4x_decompress(&h4x_a).unwrap(), sample);
+
+    let tans_a = tans_compress(&sample).unwrap();
+    let tans_b = tans_compress(&sample).unwrap();
+    assert_eq!(tans_a, tans_b, "ZTNS v1 encoding must be deterministic");
+    assert_eq!(&tans_a[0..4], &TANS_MAGIC);
+    assert_eq!(tans_a[4], TANS_VERSION);
+    assert_eq!(tans_a[5], 3); // mode 3 (4-state tANS)
+    assert_eq!(&tans_a[6..10], &(sample.len() as u32).to_le_bytes());
+    assert_eq!(
+        tans_a.as_slice(),
+        EXPECTED_ZTNS_BYTES,
+        "ZTNS v1 golden bytes drifted"
+    );
+    assert_eq!(tans_decompress(&tans_a).unwrap(), sample);
 }

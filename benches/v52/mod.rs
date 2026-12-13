@@ -4,9 +4,11 @@ use std::collections::BTreeMap;
 
 use crate::common::{BenchRecord, SameRunComparison, push_comparison};
 
+pub mod entropy;
 pub mod int_codecs;
 pub mod rank_select;
 
+pub use entropy::*;
 pub use int_codecs::*;
 pub use rank_select::bench_v52_rank_select;
 
@@ -94,6 +96,57 @@ pub fn build_v52_comparisons(
                 "bits_per_int",
                 z_bp_bpi,
                 c_bpi,
+            );
+        }
+    }
+
+    // 3. Wave 1B: Entropy Codecs (Huffman4x vs zstd_huf0 & huffman-compress; Tans vs zstd_fse & constriction)
+    let z_h4x_bpb = sp("entropy/huffman4x_bits_per_byte", 0.0);
+    let z_tans_bpb = sp("entropy/tans_bits_per_byte", 0.0);
+    let huf0_bpb = sp("entropy/zstd_huf0_bits_per_byte", 0.0);
+    let zfse_bpb = sp("entropy/zstd_fse_bits_per_byte", 0.0);
+    let hc_bpb = sp("entropy/huffman_compress_bits_per_byte", 0.0);
+    let con_bpb = sp("entropy/constriction_ans_bits_per_byte", 0.0);
+    for (op, suf) in [
+        ("encode_64kib", "encode_64kib"),
+        ("decode_64kib", "decode_64kib"),
+    ] {
+        for (c_prefix, c_label, c_bpb) in [
+            ("entropy/zstd_huf0", "zstd_huf0 (raw libzstd)", huf0_bpb),
+            ("entropy/huffman_compress", "huffman-compress", hc_bpb),
+        ] {
+            push_comparison(
+                &mut out,
+                records,
+                "entropy",
+                &format!("{op} (Huffman4x)"),
+                &format!("entropy/huffman4x/{suf}"),
+                "Huffman4x",
+                &format!("{c_prefix}/{suf}"),
+                c_label,
+                "ns/byte",
+                "bits_per_byte",
+                z_h4x_bpb,
+                c_bpb,
+            );
+        }
+        for (c_prefix, c_label, c_bpb) in [
+            ("entropy/zstd_fse", "zstd_fse (raw libzstd)", zfse_bpb),
+            ("entropy/constriction_ans", "constriction (ANS)", con_bpb),
+        ] {
+            push_comparison(
+                &mut out,
+                records,
+                "entropy",
+                &format!("{op} (Tans)"),
+                &format!("entropy/tans/{suf}"),
+                "Tans",
+                &format!("{c_prefix}/{suf}"),
+                c_label,
+                "ns/byte",
+                "bits_per_byte",
+                z_tans_bpb,
+                c_bpb,
             );
         }
     }

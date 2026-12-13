@@ -8,9 +8,11 @@ pub mod context;
 pub mod dictionary;
 pub mod fse;
 pub mod huffman;
+pub mod huffman_4x;
 pub mod parallel;
 pub mod rans;
 pub mod simd_huffman;
+pub mod tans;
 
 // Re-export main types
 pub use bit_ops::{BitOps, BitOpsConfig, BitOpsStats, EntropyBitOps};
@@ -31,6 +33,10 @@ pub use huffman::{
     ContextualHuffmanDecoder, ContextualHuffmanEncoder, HuffmanDecoder, HuffmanEncoder,
     HuffmanOrder, HuffmanTree,
 };
+pub use huffman_4x::{
+    HUFFMAN4X_DEFAULT_MAX_OUTPUT, HUFFMAN4X_MAGIC, HUFFMAN4X_MAX_BITS, HUFFMAN4X_VERSION,
+    Huffman4xWorkspace, huffman4x_compress, huffman4x_decompress, huffman4x_decompress_with_limit,
+};
 pub use parallel::{
     AdaptiveParallelEncoder, BenchmarkResult, ParallelBenchmark, ParallelConfig,
     ParallelHuffmanDecoder, ParallelHuffmanEncoder, ParallelVariant, ParallelX2Variant,
@@ -42,6 +48,10 @@ pub use rans::{
     Rans64Symbol as RansSymbol,
 };
 pub use simd_huffman::{HuffmanSimdTier, SimdHuffmanConfig, SimdHuffmanEncoder};
+pub use tans::{
+    TANS_DEFAULT_MAX_OUTPUT, TANS_MAGIC, TANS_TABLE_LOG, TANS_TABLE_SIZE, TANS_VERSION,
+    TansWorkspace, tans_compress, tans_decompress, tans_decompress_with_limit,
+};
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};

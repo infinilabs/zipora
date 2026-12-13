@@ -81,6 +81,11 @@ fn main() {
         bench_v52_int_codecs(&mut records, &mut space_metrics, sizes);
         maybe_repin_self_within_ccd();
     }
+    if run_cat("entropy") {
+        trim_allocator_arena();
+        bench_v52_entropy(&mut records, &mut space_metrics, sizes);
+        maybe_repin_self_within_ccd();
+    }
 
     flush_prealloc_space_metrics(&mut space_metrics);
     let elapsed = suite_start.elapsed();
@@ -105,7 +110,15 @@ fn main() {
         seed: SEED_BASE,
         entropy_block_source: ENTROPY_BLOCK_SOURCE.to_string(),
         host_metadata: host_metadata.clone(),
-        competitor_configs: build_competitor_configs_for(&["vers-vecs", "bitm", "bitpacking"]),
+        competitor_configs: build_competitor_configs_for(&[
+            "vers-vecs",
+            "bitm",
+            "bitpacking",
+            "zstd_huf0",
+            "zstd_fse",
+            "huffman-compress",
+            "constriction",
+        ]),
         dataset_sizes: sizes.to_map(),
         space_metrics,
         same_run_comparisons,

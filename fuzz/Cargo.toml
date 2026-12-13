@@ -92,3 +92,17 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "fuzz_huffman4x_decode"
+path = "fuzz_targets/fuzz_huffman4x_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_tans_decode"
+path = "fuzz_targets/fuzz_tans_decode.rs"
+test = false
+doc = false
+bench = false
+
