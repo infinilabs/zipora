@@ -779,23 +779,42 @@ impl RankSelectOps for AdaptiveRankSelect {
     }
 }
 
-/// Multi-dimensional adaptive selection for related bit vectors.
-///
-/// Direct storage eliminates vtable indirection.
+/// Multi-dimensional rank/select indexing one or more bit vectors (`Vec<RankSelectInterleaved256>`).
 pub struct AdaptiveMultiDimensional {
-    /// The selected implementation — always RankSelectInterleaved256
-    implementation: RankSelectInterleaved256,
-    /// Implementation name
+    /// Per-dimension `RankSelectInterleaved256` instances (invariant: `!dims.is_empty()`).
+    dims: Vec<RankSelectInterleaved256>,
+    /// Human-readable implementation description.
     implementation_name: String,
-    /// Number of dimensions
-    dimensions: usize,
 }
 
 impl AdaptiveMultiDimensional {
-    /// Create adaptive multi-dimensional rank/select for two related bit vectors
+    /// Build multi-dimensional rank/select over `bit_vectors` (`>= 1` dimensions, equal or unequal lengths).
+    pub fn new(bit_vectors: Vec<BitVector>) -> Result<Self> {
+        if bit_vectors.is_empty() {
+            return Err(ZiporaError::invalid_data(
+                "AdaptiveMultiDimensional requires at least one bit vector".to_string(),
+            ));
+        }
+        let n = bit_vectors.len();
+        let mut dims = Vec::with_capacity(n);
+        for bv in bit_vectors {
+            dims.push(RankSelectInterleaved256::new(bv)?);
+        }
+        let implementation_name = if n == 1 {
+            "RankSelectInterleaved256 (single dimension)".to_string()
+        } else {
+            format!("RankSelectInterleaved256 ({n} dimensions)")
+        };
+        Ok(Self {
+            dims,
+            implementation_name,
+        })
+    }
+
+    /// Create adaptive multi-dimensional rank/select for two related bit vectors (legacy single-dim behavior).
     #[deprecated(
         since = "5.0.1",
-        note = "only the first bit vector is indexed; use RankSelectMixedIL256::new(bv0, bv1) for two-dimensional rank/select"
+        note = "only the first bit vector is indexed; use AdaptiveMultiDimensional::new(vec![bv0, bv1]) or RankSelectMixedIL256::new(bv0, bv1) for multi-dimensional rank/select"
     )]
     pub fn new_dual(bit_vector1: BitVector, bit_vector2: BitVector) -> Result<Self> {
         if bit_vector1.len() != bit_vector2.len() {
@@ -803,64 +822,116 @@ impl AdaptiveMultiDimensional {
                 "Bit vectors must have the same length".to_string(),
             ));
         }
-
-        // Since we only have RankSelectInterleaved256 available and it's the best performer,
-        // we use it for the first bit vector. Multi-dimensional support can be enhanced later.
-        let implementation = RankSelectInterleaved256::new(bit_vector1)?;
-
-        Ok(Self {
-            implementation,
-            implementation_name: "RankSelectInterleaved256 (single dimension)".to_string(),
-            dimensions: 1,
-        })
+        Self::new(vec![bit_vector1])
     }
 
-    /// Get the name of the selected implementation
+    /// Get the name of the selected implementation.
     pub fn implementation_name(&self) -> &str {
         &self.implementation_name
     }
 
-    /// Get the number of dimensions
+    /// Get the number of indexed dimensions.
     pub fn dimensions(&self) -> usize {
-        self.dimensions
+        self.dims.len()
+    }
+
+    #[inline]
+    fn dim_ref(&self, dim: usize) -> Result<&RankSelectInterleaved256> {
+        self.dims
+            .get(dim)
+            .ok_or_else(|| ZiporaError::out_of_bounds(dim, self.dims.len()))
+    }
+
+    /// Count set bits in `[0, pos)` for dimension `dim`.
+    #[inline]
+    pub fn rank1_dim(&self, dim: usize, pos: usize) -> Result<usize> {
+        Ok(self.dim_ref(dim)?.rank1(pos))
+    }
+
+    /// Count clear bits in `[0, pos)` for dimension `dim`.
+    #[inline]
+    pub fn rank0_dim(&self, dim: usize, pos: usize) -> Result<usize> {
+        Ok(self.dim_ref(dim)?.rank0(pos))
+    }
+
+    /// Position of the `k`-th set bit (0-indexed) in dimension `dim`.
+    #[inline]
+    pub fn select1_dim(&self, dim: usize, k: usize) -> Result<usize> {
+        self.dim_ref(dim)?.select1(k)
+    }
+
+    /// Position of the `k`-th clear bit (0-indexed) in dimension `dim`.
+    #[inline]
+    pub fn select0_dim(&self, dim: usize, k: usize) -> Result<usize> {
+        self.dim_ref(dim)?.select0(k)
+    }
+
+    /// Bit value at `index` in dimension `dim`.
+    #[inline]
+    pub fn get_dim(&self, dim: usize, index: usize) -> Result<Option<bool>> {
+        Ok(self.dim_ref(dim)?.get(index))
+    }
+
+    /// Bit length of dimension `dim`.
+    #[inline]
+    pub fn len_dim(&self, dim: usize) -> Result<usize> {
+        Ok(self.dim_ref(dim)?.len())
+    }
+
+    /// Total set bits in dimension `dim`.
+    #[inline]
+    pub fn count_ones_dim(&self, dim: usize) -> Result<usize> {
+        Ok(self.dim_ref(dim)?.count_ones())
     }
 }
 
 impl RankSelectOps for AdaptiveMultiDimensional {
     #[inline]
     fn rank1(&self, pos: usize) -> usize {
-        self.implementation.rank1(pos)
+        self.dims[0].rank1(pos)
     }
 
     #[inline]
     fn rank0(&self, pos: usize) -> usize {
-        self.implementation.rank0(pos)
+        self.dims[0].rank0(pos)
     }
 
     #[inline]
     fn select1(&self, k: usize) -> Result<usize> {
-        self.implementation.select1(k)
+        self.dims[0].select1(k)
     }
 
     #[inline]
     fn select0(&self, k: usize) -> Result<usize> {
-        self.implementation.select0(k)
+        self.dims[0].select0(k)
     }
 
     fn len(&self) -> usize {
-        self.implementation.len()
+        self.dims[0].len()
     }
 
     fn count_ones(&self) -> usize {
-        self.implementation.count_ones()
+        self.dims[0].count_ones()
     }
 
     fn get(&self, index: usize) -> Option<bool> {
-        self.implementation.get(index)
+        self.dims[0].get(index)
     }
 
     fn space_overhead_percent(&self) -> f64 {
-        self.implementation.space_overhead_percent()
+        if self.dims.len() == 1 {
+            return self.dims[0].space_overhead_percent();
+        }
+        let total_raw: usize = self.dims.iter().map(|d| d.len().div_ceil(8)).sum();
+        if total_raw == 0 {
+            return 0.0;
+        }
+        let weighted: f64 = self
+            .dims
+            .iter()
+            .map(|d| d.space_overhead_percent() * d.len().div_ceil(8) as f64)
+            .sum();
+        weighted / total_raw as f64
     }
 }
 
@@ -1272,5 +1343,177 @@ mod tests {
         for pos in [0, 1000, 5000, 9999] {
             assert_eq!(adaptive.rank1(pos), interleaved.rank1(pos));
         }
+    }
+
+    #[test]
+    fn test_adaptive_multi_dimensional_new_and_dim_ops() {
+        // Reject empty Vec
+        assert!(matches!(
+            AdaptiveMultiDimensional::new(vec![]),
+            Err(ZiporaError::InvalidData { .. })
+        ));
+
+        // All-empty dimensions -> weighted overhead 0.0
+        let empty_2d =
+            AdaptiveMultiDimensional::new(vec![BitVector::new(), BitVector::new()]).unwrap();
+        assert_eq!(empty_2d.dimensions(), 2);
+        assert_eq!(
+            empty_2d.implementation_name(),
+            "RankSelectInterleaved256 (2 dimensions)"
+        );
+        assert_eq!(empty_2d.space_overhead_percent(), 0.0);
+        assert_eq!(empty_2d.len_dim(0).unwrap(), 0);
+        assert_eq!(empty_2d.len_dim(1).unwrap(), 0);
+        assert!(matches!(
+            empty_2d.len_dim(2),
+            Err(ZiporaError::OutOfBounds { index: 2, size: 2 })
+        ));
+
+        // 1D, 2D, 3D, 5D including ragged lengths
+        let bvs = vec![
+            create_sparse_bitvector(512, 2),
+            create_sparse_bitvector(1024, 5),
+            create_sparse_bitvector(777, 11),
+            create_sparse_bitvector(64, 1),
+            create_sparse_bitvector(2048, 17),
+        ];
+        let amd_1d = AdaptiveMultiDimensional::new(vec![bvs[0].clone()]).unwrap();
+        assert_eq!(amd_1d.dimensions(), 1);
+        assert_eq!(
+            amd_1d.implementation_name(),
+            "RankSelectInterleaved256 (single dimension)"
+        );
+        let direct_0 = RankSelectInterleaved256::new(bvs[0].clone()).unwrap();
+        assert_eq!(
+            amd_1d.space_overhead_percent(),
+            direct_0.space_overhead_percent()
+        );
+
+        // Non-empty 2D and 3D cases (ragged lengths)
+        let amd_2d = AdaptiveMultiDimensional::new(bvs[..2].to_vec()).unwrap();
+        assert_eq!(amd_2d.dimensions(), 2);
+        assert_eq!(
+            amd_2d.implementation_name(),
+            "RankSelectInterleaved256 (2 dimensions)"
+        );
+        assert_eq!(amd_2d.len_dim(1).unwrap(), bvs[1].len());
+        let amd_3d = AdaptiveMultiDimensional::new(bvs[..3].to_vec()).unwrap();
+        assert_eq!(amd_3d.dimensions(), 3);
+        assert_eq!(
+            amd_3d.implementation_name(),
+            "RankSelectInterleaved256 (3 dimensions)"
+        );
+        assert_eq!(amd_3d.len_dim(2).unwrap(), bvs[2].len());
+
+        let amd_5d = AdaptiveMultiDimensional::new(bvs.clone()).unwrap();
+        assert_eq!(amd_5d.dimensions(), 5);
+        assert_eq!(
+            amd_5d.implementation_name(),
+            "RankSelectInterleaved256 (5 dimensions)"
+        );
+
+        // RankSelectOps trait delegation to dim 0
+        assert_eq!(amd_5d.len(), amd_5d.len_dim(0).unwrap());
+        assert_eq!(amd_5d.count_ones(), amd_5d.count_ones_dim(0).unwrap());
+        for pos in [0, 1, 17, 64, bvs[0].len() / 2, bvs[0].len()] {
+            assert_eq!(amd_5d.rank1(pos), amd_5d.rank1_dim(0, pos).unwrap());
+            assert_eq!(amd_5d.rank0(pos), amd_5d.rank0_dim(0, pos).unwrap());
+            assert_eq!(amd_5d.get(pos), amd_5d.get_dim(0, pos).unwrap());
+        }
+        assert_eq!(
+            amd_5d.select1(0).unwrap(),
+            amd_5d.select1_dim(0, 0).unwrap()
+        );
+        assert_eq!(
+            amd_5d.select0(0).unwrap(),
+            amd_5d.select0_dim(0, 0).unwrap()
+        );
+
+        let mut weighted_num = 0.0f64;
+        let mut total_raw = 0usize;
+        for (dim, bv) in bvs.iter().enumerate() {
+            let reference = RankSelectInterleaved256::new(bv.clone()).unwrap();
+            let raw = bv.len().div_ceil(8);
+            weighted_num += reference.space_overhead_percent() * raw as f64;
+            total_raw += raw;
+            assert_eq!(amd_5d.len_dim(dim).unwrap(), reference.len());
+            assert_eq!(amd_5d.count_ones_dim(dim).unwrap(), reference.count_ones());
+            for pos in [0, 1, 17, 63, 64, reference.len() / 2, reference.len()] {
+                assert_eq!(amd_5d.rank1_dim(dim, pos).unwrap(), reference.rank1(pos));
+                assert_eq!(amd_5d.rank0_dim(dim, pos).unwrap(), reference.rank0(pos));
+                assert_eq!(amd_5d.get_dim(dim, pos).unwrap(), reference.get(pos));
+            }
+            if reference.count_ones() > 0 {
+                assert_eq!(
+                    amd_5d.select1_dim(dim, 0).unwrap(),
+                    reference.select1(0).unwrap()
+                );
+                let last = reference.count_ones() - 1;
+                assert_eq!(
+                    amd_5d.select1_dim(dim, last).unwrap(),
+                    reference.select1(last).unwrap()
+                );
+            }
+            assert!(matches!(
+                amd_5d.select1_dim(dim, reference.count_ones()),
+                Err(ZiporaError::OutOfBounds { .. })
+            ));
+            let zeros = reference.len() - reference.count_ones();
+            if zeros > 0 {
+                assert_eq!(
+                    amd_5d.select0_dim(dim, 0).unwrap(),
+                    reference.select0(0).unwrap()
+                );
+            }
+            assert!(matches!(
+                amd_5d.select0_dim(dim, zeros),
+                Err(ZiporaError::OutOfBounds { .. })
+            ));
+        }
+        let expected_oh = weighted_num / total_raw as f64;
+        assert!((amd_5d.space_overhead_percent() - expected_oh).abs() < 1e-12);
+
+        // Out-of-bounds dim on every *_dim method
+        assert!(matches!(
+            amd_5d.rank1_dim(5, 0),
+            Err(ZiporaError::OutOfBounds { index: 5, size: 5 })
+        ));
+        assert!(matches!(
+            amd_5d.rank0_dim(5, 0),
+            Err(ZiporaError::OutOfBounds { index: 5, size: 5 })
+        ));
+        assert!(matches!(
+            amd_5d.select1_dim(5, 0),
+            Err(ZiporaError::OutOfBounds { index: 5, size: 5 })
+        ));
+        assert!(matches!(
+            amd_5d.select0_dim(5, 0),
+            Err(ZiporaError::OutOfBounds { index: 5, size: 5 })
+        ));
+        assert!(matches!(
+            amd_5d.get_dim(5, 0),
+            Err(ZiporaError::OutOfBounds { index: 5, size: 5 })
+        ));
+        assert!(matches!(
+            amd_5d.len_dim(5),
+            Err(ZiporaError::OutOfBounds { index: 5, size: 5 })
+        ));
+        assert!(matches!(
+            amd_5d.count_ones_dim(5),
+            Err(ZiporaError::OutOfBounds { index: 5, size: 5 })
+        ));
+
+        // Legacy new_dual stays bit-identical
+        #[allow(deprecated)]
+        let legacy = AdaptiveMultiDimensional::new_dual(bvs[0].clone(), bvs[0].clone()).unwrap();
+        assert_eq!(legacy.dimensions(), 1);
+        assert_eq!(
+            legacy.implementation_name(),
+            "RankSelectInterleaved256 (single dimension)"
+        );
+        assert_eq!(
+            legacy.space_overhead_percent(),
+            direct_0.space_overhead_percent()
+        );
     }
 }
