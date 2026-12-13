@@ -22,10 +22,10 @@ from audit_common import scan_rust_file, is_test_file
 
 BASE_IDENTIFIERS = {
     'data', 'buffer', 'bytes', 'input', 'slice', 'src', 'buf',
-    'in_buf', 'out_buf', 'hdr', 'header', 'raw_name', 'name_bytes',
+    'in_buf', 'out_buf', 'hdr', 'header', 'raw_name', 'name_bytes', 'packed',
 }
 BUF_DECL_PATTERN = re.compile(
-    r'\b(?:let\s+(?:mut\s+)?([a-z_][a-z0-9_]*)\s*(?::\s*&?\[u8\s*;[^\]]+\])?\s*=\s*(?:\[0u8\s*;|\*b"|&?(?:self\.)?(?:data|buffer|bytes|input|slice|src|buf|in_buf|out_buf|hdr|header)\b)|([a-z_][a-z0-9_]*)\s*:\s*&(?:mut\s+)?\[u8\s*;[^\]]+\])'
+    r'\b(?:let\s+(?:mut\s+)?([a-z_][a-z0-9_]*)\s*(?::\s*&?\[u8\s*;[^\]]+\])?\s*=\s*(?:\[0u8\s*;|\*b"|&?(?:self\.)?(?:data|buffer|bytes|input|slice|src|buf|in_buf|out_buf|hdr|header|packed)\b)|([a-z_][a-z0-9_]*)\s*:\s*&(?:mut\s+)?\[u8\s*;[^\]]+\])'
 )
 ANY_BRACKET_PATTERN = re.compile(r'(?<![#!:\w])\b[a-z_][a-z0-9_]*\[[^\];]+\]')
 GET_PATTERN = re.compile(r'\.get(?:_mut)?\(')

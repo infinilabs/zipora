@@ -76,6 +76,11 @@ fn main() {
         bench_v52_rank_select(&mut records, &mut space_metrics, sizes);
         maybe_repin_self_within_ccd();
     }
+    if run_cat("int_codecs") {
+        trim_allocator_arena();
+        bench_v52_int_codecs(&mut records, &mut space_metrics, sizes);
+        maybe_repin_self_within_ccd();
+    }
 
     flush_prealloc_space_metrics(&mut space_metrics);
     let elapsed = suite_start.elapsed();
@@ -100,7 +105,7 @@ fn main() {
         seed: SEED_BASE,
         entropy_block_source: ENTROPY_BLOCK_SOURCE.to_string(),
         host_metadata: host_metadata.clone(),
-        competitor_configs: build_competitor_configs_for(&["vers-vecs", "bitm"]),
+        competitor_configs: build_competitor_configs_for(&["vers-vecs", "bitm", "bitpacking"]),
         dataset_sizes: sizes.to_map(),
         space_metrics,
         same_run_comparisons,

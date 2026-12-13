@@ -6,6 +6,7 @@
 
 pub mod adaptive;
 pub mod dict_zip;
+pub mod simd_bitpack;
 pub mod simd_pattern_match;
 pub mod stream_vbyte;
 pub mod suffix_array;
@@ -15,6 +16,7 @@ pub use dict_zip::{
     DfaCache, DictionaryBuilder as PaZipDictionaryBuilder, DictionaryBuilderConfig, Match,
     PatternMatcher, SuffixArrayDictionary, SuffixArrayDictionaryConfig,
 };
+pub use simd_bitpack::{BitPackedStream, SimdBitPack256};
 pub use simd_pattern_match::{
     ParallelMode, SimdMatchResult, SimdPatternConfig, SimdPatternMatcher, SimdPatternTier,
     get_global_simd_pattern_matcher,

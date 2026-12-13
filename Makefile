@@ -325,10 +325,12 @@ miri_pool:
 # `cfg!(miri)`, while `StreamVByte::{encode_deltas,encode_raw,decode_deltas}`
 # and `GroupVarint::{encode_deltas,decode_deltas}` dispatch via
 # `is_x86_feature_detected!("ssse3")` (exercising their SSSE3 kernels under
-# Miri on x86_64).
+# Miri on x86_64), and `simd_bitpack` tests scalar, SSE2, and AVX2 kernels
+# directly across all 33 bit widths.
 miri_simd:
 	$(CARGO_MIRI) test --lib algorithms::bit_ops
 	$(CARGO_MIRI) test --lib compression::stream_vbyte
+	$(CARGO_MIRI) test --lib compression::simd_bitpack
 	$(CARGO_MIRI) test --lib algorithms::simd_search
 
 # src/algorithms under Miri (plan.md S20-R10, S21-R4). Two Miri runs, and make
@@ -465,10 +467,11 @@ endif
 
 # The suites whose #[target_feature] kernels differ between the two builds,
 # rebuilt with no target features (MIRI_SCALAR=1, target/miri-scalar), so the
-# scalar code those kernels replace is Miri-checked too. miri_core, miri_pool
-# and miri_simd run no #[target_feature] kernel in either build, so they are
-# not repeated. Which kernels miri_tests and miri_full run in each build has
-# not been fully measured.
+# scalar code those kernels replace is Miri-checked too. miri_core and
+# miri_pool run no #[target_feature] kernel in either build, while miri_simd
+# exercises SSSE3 in stream_vbyte and AVX2/SSE2/scalar directly in
+# simd_bitpack within a single build, so they are not repeated. Which kernels
+# miri_tests and miri_full run in each build has not been fully measured.
 miri_scalar:
 	$(MAKE) --no-print-directory MIRI_SCALAR=1 miri_cspp miri_string miri_io miri_algorithms miri_c12
 
@@ -725,7 +728,7 @@ help:
 	@echo "  miri_core        Miri on the container and hash-map cores"
 	@echo "  miri_cspp        Miri on ConcurrentCsppTrie (races/UB, small scale)"
 	@echo "  miri_pool        Miri on the memory pools (layout/provenance UB)"
-	@echo "  miri_simd        Miri on bit_ops, stream_vbyte, simd_search"
+	@echo "  miri_simd        Miri on bit_ops, stream_vbyte, simd_bitpack, simd_search"
 	@echo "  miri_string      Miri on src/string"
 	@echo "  miri_algorithms  Miri on src/algorithms (Tree Borrows for 13 radix tests)"
 	@echo "  miri_scalar      miri_cspp/string/algorithms with no target features"
