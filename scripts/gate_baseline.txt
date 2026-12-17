@@ -1,6 +1,6 @@
 # Gate Baseline for Zipora (Rule B8)
 # Tracks test count drift. If any count drops below this baseline, make sanity fails.
-lib_debug=3233
-lib_release=3249
-doctests=229
-all_targets=3925
+lib_debug=3342
+lib_release=3358
+doctests=231
+all_targets=4097

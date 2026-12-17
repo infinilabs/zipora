@@ -848,8 +848,8 @@ fn test_s54_r1_provenance_across_checkouts_dirty_trees_and_retries_not_disabled(
         "S54-R1: scripts/bench_compare.py must verify provenance via commit + rustflags + cargo_lock_sha256"
     );
 
-    // 3. All 3 committed baselines must carry a 64-hex host_metadata.cargo_lock_sha256.
-    for suite in ["core_bench", "competitor_bench", "e2e_search"] {
+    // 3. All 4 committed baselines must carry a 64-hex host_metadata.cargo_lock_sha256.
+    for suite in ["core_bench", "competitor_bench", "e2e_search", "v52_bench"] {
         let path = manifest_dir
             .join("benches/baselines/bindiego")
             .join(format!("{suite}.json"));
@@ -1643,6 +1643,20 @@ fn test_rel_r2_rustc_vv_provenance_and_mismatch_reporting() {
     }
     assert_eq!(recorded_rustc[0], recorded_rustc[1]);
     assert_eq!(recorded_rustc[0], recorded_rustc[2]);
+
+    // Standalone `rustc_vv` validation for `v52_bench.json` (decoupled from cross-suite commit coupling).
+    let v52_raw =
+        std::fs::read_to_string(manifest_dir.join("benches/baselines/bindiego/v52_bench.json"))
+            .expect("read v52_bench baseline");
+    let v52_doc: serde_json::Value =
+        serde_json::from_str(&v52_raw).expect("parse v52_bench baseline");
+    let v52_rustc_vv = v52_doc["host_metadata"]["rustc_vv"]
+        .as_str()
+        .expect("REL-R2: v52_bench.json missing host_metadata.rustc_vv");
+    assert!(
+        v52_rustc_vv.starts_with("rustc ") && v52_rustc_vv.contains("\nLLVM version:"),
+        "REL-R2: v52_bench.json has invalid host_metadata.rustc_vv: {v52_rustc_vv:?}"
+    );
 
     // 2. bench_compare.py must reject missing rustc_vv and report COMPILER MISMATCH when
     // baseline and current rustc_vv differ, while keeping --confirm-retries active.

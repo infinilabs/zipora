@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Entropy stack-frame lint (`#46`, `a8bb608`)**: Built `FastSymbolTable` in `src/entropy/huffman/interleaved.rs` via heap-allocated `vec![[HuffmanEncSymbol::default(); 256]; 257].into_boxed_slice().try_into()` (preserving the fixed-size `Box<[[HuffmanEncSymbol; 256]; 257]>` alias with zero extra bounds checks on the hot path and zero new `.expect()` calls), resolving nightly `clippy::large_unopt_stack_frames` (`529,159 > 512,000` bytes).
+
+### CI & Dependencies
+- **Weekly Miri/TSan AArch64 clippy stability (`#46`, `a8bb608`)**: Pinned the `aarch64-unknown-linux-gnu` clippy step inside `make miri_weak` (`Makefile`) and `.github/workflows/adversarial.yml` (`weekly_miri_tsan`) to `+stable` so nightly-only clippy lints no longer block Miri/TSan runs.
+- **`Cargo.lock` refresh (`9a0c7b6`)**: Refreshed MSRV `1.95`-compatible dependencies (`49` locked package updates including `zstd-sys 2.2.0+zstd.1.6.0`, `zstd 0.14.5`, `ahash 0.8.16`, `lz4_flex 0.14.2`, `radix_trie 0.3.1`, `voracious_radix_sort 1.2.2`, `memchr 2.8.4`), clearing the yanked `pin-project-lite` audit warning (`make audit` clean with `0` warnings).
+
+### Benchmarks & Provenance
+- **Decoupled `v52_bench` harness (`7d35d9f`)**: Added `benches/v52_bench.rs` with shared `benches/common/{comparisons,zstd_raw}.rs` helpers, decoupled `v52_bench` from cross-suite commit coupling in `scripts/bench_compare.py` while retaining standalone provenance enforcement (`cargo_lock_sha256`, `rustflags`, `rustc_vv`), and added paired positive/negative provenance tests in `tests/memory_footprint_e6.rs`.
+- **Stage A quiet-host 3-pass re-baseline (`e39ba8d`, `ae2c87e`, `829022f`)**: Synced competitor metadata (fixing stale `std 1.97.1 -> 1.100.1` strings and live `zstd-sys`/`radix_trie` versions) and re-recorded `core_bench`, `competitor_bench`, `e2e_search`, and `v52_bench` baselines on `bindiego` (`rustc 1.100.1 (20ddd0171 2026-11-25), LLVM 23.1.5`, `d0f10f8`). Historical E3 standing remains **`80/197 LEADING`** (`0` verdict flips; `121/197 = 61.4%` primary faster/tied); `e2e_search` measures **`20,083.97 QPS`** (`1.65x` vs `tantivy` `12,200.32 QPS`, `2.34x` vs uncompressed `8,568.78 QPS`, `recall@10 = 1.0`).
+
 ## [5.1.1] - 2026-12-03
 
 ### Benchmarks & Provenance
