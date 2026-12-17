@@ -671,6 +671,8 @@ mod tests {
         for (s0, s1) in [(true, false), (false, true)] {
             let rs = RankSelect2048::with_options(bv_from_fn(bits.len(), |i| bits[i]), s0, s1, 64)
                 .unwrap();
+            assert_eq!(rs.0.select0_samples.is_empty(), !s0);
+            assert_eq!(rs.0.select1_samples.is_empty(), !s1);
             verify_exhaustive(&rs, &bits);
         }
         assert!(matches!(

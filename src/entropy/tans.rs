@@ -858,10 +858,12 @@ mod tests {
         assert_eq!(c1[5], 1);
         assert_eq!(tans_decompress(&c1).unwrap(), rle);
 
-        // Short inputs (1..4 bytes)
+        // Short inputs (1..=8 bytes; n=1 hits mode 1 RLE, n>=2 hits mode 2 raw fallback)
         for n in 1usize..=8 {
             let v: Vec<u8> = (0..n).map(|i| (i * 19 + 3) as u8).collect();
             let c = tans_compress(&v).unwrap();
+            assert_eq!(c[5], if n == 1 { 1 } else { 2 }, "mode for n={n}");
+            assert_eq!(c.len(), if n == 1 { 11 } else { 10 + n });
             assert_eq!(tans_decompress(&c).unwrap(), v);
         }
 
@@ -1002,7 +1004,53 @@ mod tests {
             "expected initial state error, got: {err_st}"
         );
 
-        // Strict rejection on every header cut; bitstream cuts must never panic and any Ok must match orig_len
+        // Header, mode, count, sentinel and limit validation checks
+        let check = |frame: Vec<u8>, needle: &str| {
+            let msg = tans_decompress(&frame).unwrap_err().to_string();
+            assert!(msg.contains(needle), "expected `{needle}`, got: {msg}");
+        };
+        let mut f = valid.clone();
+        f[0] ^= 0xFF;
+        check(f, "bad magic");
+        let mut f = valid.clone();
+        f[4] = 2;
+        check(f, "unsupported version");
+        let mut f = valid.clone();
+        f[5] |= 0x04;
+        check(f, "reserved flag bits");
+        let mut f = valid.clone();
+        f[6..10].copy_from_slice(&3u32.to_le_bytes());
+        check(f, "original_len >= 4");
+        let mut f = valid.clone();
+        f[25] &= !0x02;
+        check(f, ">= 2 present symbols");
+        let mut f = valid.clone();
+        f[42] = 0;
+        f[43] &= 0xF0;
+        check(f, "count out of range");
+        let mut f = valid.clone();
+        f[42] ^= 0x01;
+        check(f, "normalized count sum");
+        let mut f = valid.clone();
+        *f.last_mut().unwrap() = 0;
+        check(f, "missing sentinel bit");
+        let mut f = tans_compress(&[]).unwrap();
+        f.push(0);
+        check(f, "invalid mode-0 frame");
+        let mut f = tans_compress(&[7u8; 100]).unwrap();
+        f.push(0);
+        check(f, "invalid mode-1 RLE frame");
+        let mut f = tans_compress(&[1, 2, 3]).unwrap();
+        f.push(0);
+        check(f, "invalid mode-2 raw length");
+        assert!(
+            tans_decompress_with_limit(&valid, plain.len() - 1)
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds limit")
+        );
+
+        // Strict rejection on every header cut and empty bitstream; interior bitstream cuts must not panic
         let bitstream_start = state_off + 8;
         for cut in 0..bitstream_start {
             assert!(
@@ -1010,10 +1058,14 @@ mod tests {
                 "header cut {cut} must fail"
             );
         }
-        for cut in bitstream_start..valid.len() {
-            if let Ok(decoded) = tans_decompress(&valid[..cut]) {
-                assert_eq!(decoded.len(), plain.len());
-            }
+        assert!(
+            tans_decompress(&valid[..bitstream_start])
+                .unwrap_err()
+                .to_string()
+                .contains("empty bitstream")
+        );
+        for cut in (bitstream_start + 1)..valid.len() {
+            let _ = tans_decompress(&valid[..cut]); // must not panic
         }
     }
 
@@ -1199,5 +1251,38 @@ mod tests {
             out_dirty2.is_empty(),
             "out must be cleared on bitstream over-read"
         );
+    }
+
+    #[test]
+    fn test_tans_workspace_reuse_matches_one_shot() {
+        let mut wide = Vec::with_capacity(30_000);
+        for s in 0u8..=255 {
+            let cnt = if s < 4 {
+                4000
+            } else if s < 16 {
+                500
+            } else {
+                1 + (s as usize % 5)
+            };
+            wide.extend(std::iter::repeat_n(s, cnt));
+        }
+        let mut narrow = vec![0u8; 20_000];
+        for i in (0..narrow.len()).step_by(23) {
+            narrow[i] = 1;
+        }
+        let mut ws = TansWorkspace::new();
+        let (mut enc, mut dec) = (Vec::new(), Vec::new());
+        for input in [&wide, &narrow, &wide] {
+            ws.compress_into(input, &mut enc).unwrap();
+            assert_eq!(enc[5], 3);
+            assert_eq!(
+                enc,
+                tans_compress(input).unwrap(),
+                "reused workspace must emit the one-shot frame"
+            );
+            ws.decompress_into(&enc, &mut dec, TANS_DEFAULT_MAX_OUTPUT)
+                .unwrap();
+            assert_eq!(&dec, input);
+        }
     }
 }

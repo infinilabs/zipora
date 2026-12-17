@@ -1270,7 +1270,7 @@ mod tests {
             let mut buf_scalar = vec![0xBBu8; expected_bytes];
             compress_scalar(&vals, &mut buf_scalar, w);
             assert_eq!(buf_scalar, buf_pub, "scalar vs public bytes width {w}");
-            let mut out_scalar = [0u32; 256];
+            let mut out_scalar = [0x5555_5555u32; 256];
             decompress_scalar(&buf_scalar, &mut out_scalar, w);
             assert_eq!(out_scalar, expected_raw, "scalar decode width {w}");
 
@@ -1286,7 +1286,7 @@ mod tests {
             assert!(SimdBitPack256::num_bits_sorted(initial, &sorted_vals) <= w);
             let mut sbuf_scalar = vec![0u8; expected_bytes];
             compress_sorted_scalar(initial, &sorted_vals, &mut sbuf_scalar, w);
-            let mut sout_scalar = [0u32; 256];
+            let mut sout_scalar = [0x5555_5555u32; 256];
             decompress_sorted_scalar(initial, &sbuf_scalar, &mut sout_scalar, w);
             assert_eq!(sout_scalar, sorted_vals, "scalar sorted width {w}");
 
@@ -1299,7 +1299,7 @@ mod tests {
             }
             let mut sbuf_narrow_scalar = vec![0u8; expected_bytes];
             compress_sorted_scalar(initial, &vals, &mut sbuf_narrow_scalar, w);
-            let mut sout_narrow_raw = [0u32; 256];
+            let mut sout_narrow_raw = [0x5555_5555u32; 256];
             decompress_scalar(&sbuf_narrow_scalar, &mut sout_narrow_raw, w);
             assert_eq!(
                 sout_narrow_raw, expected_masked_deltas,
@@ -1450,6 +1450,23 @@ mod tests {
         };
         assert!(oversized_data_len.decode_raw().is_err());
         assert!(oversized_data_len.decode_deltas().is_err());
+        let full_bad_width = BitPackedStream {
+            widths: vec![33],
+            data: vec![0; 33 * 32],
+            count: 256,
+        };
+        let full_short_data = BitPackedStream {
+            widths: vec![8],
+            data: vec![0; 255],
+            count: 256,
+        };
+        let mut buf256 = vec![0u32; 256];
+        for s in [&full_bad_width, &full_short_data] {
+            assert!(s.decode_raw().is_err());
+            assert!(s.decode_deltas().is_err());
+            assert!(s.decode_into(&mut buf256).is_err());
+            assert!(s.decode_deltas_into(&mut buf256).is_err());
+        }
         let ok = BitPackedStream::encode_raw(&short_w20);
         let mut too_small = vec![0u32; 9];
         assert!(ok.decode_into(&mut too_small).is_err());

@@ -947,10 +947,12 @@ mod tests {
         assert_eq!(c1[5], 1);
         assert_eq!(huffman4x_decompress(&c1).unwrap(), rle_in);
 
-        // Short / incompressible -> raw passthrough (mode 2)
+        // Short / incompressible -> raw passthrough (mode 2; n=1 hits mode 1 RLE)
         for n in [1usize, 2, 3, 4, 5, 7, 16] {
             let raw_in: Vec<u8> = (0..n).map(|i| (i * 37 + 13) as u8).collect();
             let c2 = huffman4x_compress(&raw_in).unwrap();
+            assert_eq!(c2[5], if n == 1 { 1 } else { 2 }, "mode for n={n}");
+            assert_eq!(c2.len(), if n == 1 { 11 } else { 10 + n });
             assert_eq!(huffman4x_decompress(&c2).unwrap(), raw_in);
         }
 
@@ -1087,7 +1089,14 @@ mod tests {
     #[test]
     fn test_huffman4x_malformed_frames_and_prealloc_cap() {
         assert!(huffman4x_decompress(&[]).is_err());
-        assert!(huffman4x_decompress(b"BAD!123456").is_err());
+        let mut bad_magic = huffman4x_compress(&[]).unwrap();
+        bad_magic[0] ^= 0xFF;
+        assert!(
+            huffman4x_decompress(&bad_magic)
+                .unwrap_err()
+                .to_string()
+                .contains("bad magic")
+        );
 
         // Unsupported version
         let mut bad_ver = huffman4x_compress(&[]).unwrap();
@@ -1209,14 +1218,13 @@ mod tests {
                 .contains("non-zero padding nibble")
         );
 
-        // Bad Kraft sum
+        // Bad Kraft sum (three 1-bit codes => Kraft sum 3 != 2; exercises Kraft clause, not present < 2)
         let mut bad_kraft = valid_enc.clone();
-        bad_kraft[12] = 0x00; // zero out sym 0's length
+        bad_kraft[12] = 0x11;
+        let err_kraft = huffman4x_decompress(&bad_kraft).unwrap_err().to_string();
         assert!(
-            huffman4x_decompress(&bad_kraft)
-                .unwrap_err()
-                .to_string()
-                .contains("invalid Kraft sum")
+            err_kraft.contains("invalid Kraft sum") && err_kraft.contains("(3 symbols)"),
+            "unexpected error: {err_kraft}"
         );
 
         // l0 == 0
@@ -1384,5 +1392,37 @@ mod tests {
             out_dirty2.is_empty(),
             "out must be cleared on stream over-read"
         );
+    }
+
+    #[test]
+    fn test_huffman4x_workspace_reuse_matches_one_shot() {
+        let wide: Vec<u8> = (0..4096usize)
+            .map(|i| {
+                if i.is_multiple_of(2) {
+                    0
+                } else if i % 4 == 1 {
+                    1
+                } else {
+                    2 + (i % 250) as u8
+                }
+            })
+            .collect();
+        let narrow: Vec<u8> = (0..2048usize)
+            .map(|i| if i.is_multiple_of(3) { 0 } else { 2 })
+            .collect();
+        let mut ws = Huffman4xWorkspace::new();
+        let (mut enc, mut dec) = (Vec::new(), Vec::new());
+        for input in [&wide, &narrow, &wide] {
+            ws.compress_into(input, &mut enc).unwrap();
+            assert_eq!(enc[5], 3);
+            assert_eq!(
+                enc,
+                huffman4x_compress(input).unwrap(),
+                "reused workspace must emit the one-shot frame"
+            );
+            ws.decompress_into(&enc, &mut dec, HUFFMAN4X_DEFAULT_MAX_OUTPUT)
+                .unwrap();
+            assert_eq!(&dec, input);
+        }
     }
 }
