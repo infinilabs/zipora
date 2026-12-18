@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### CI & Dependencies
 - **Weekly Miri/TSan AArch64 clippy stability (`#46`, `a8bb608`)**: Pinned the `aarch64-unknown-linux-gnu` clippy step inside `make miri_weak` (`Makefile`) and `.github/workflows/adversarial.yml` (`weekly_miri_tsan`) to `+stable` so nightly-only clippy lints no longer block Miri/TSan runs.
-- **`Cargo.lock` refresh (`9a0c7b6`)**: Refreshed MSRV `1.95`-compatible dependencies (`49` locked package updates including `zstd-sys 2.2.0+zstd.1.6.0`, `zstd 0.14.5`, `ahash 0.8.16`, `lz4_flex 0.14.2`, `radix_trie 0.3.1`, `voracious_radix_sort 1.2.2`, `memchr 2.8.4`), clearing the yanked `pin-project-lite` audit warning (`make audit` clean with `0` warnings).
+- **`Cargo.lock` refresh (`9a0c7b6`)**: Refreshed MSRV `1.95`-compatible dependencies (`49` locked package updates including `zstd-sys 2.2.0+zstd.1.6.0`, `zstd 0.14.5`, `ahash 0.8.16`, `lz4_flex 0.14.2`, `radix_trie 0.3.1`, `voracious_radix_sort 1.2.2`, `memchr 2.8.4`), clearing the yanked `pin-project-lite` audit warning (`make audit` passing with `2` allowed advisories: `RUSTSEC-2025-0141`, `RUSTSEC-2026-0253`).
 
 ### Benchmarks & Provenance
 - **Decoupled `v52_bench` harness (`7d35d9f`)**: Added `benches/v52_bench.rs` with shared `benches/common/{comparisons,zstd_raw}.rs` helpers, decoupled `v52_bench` from cross-suite commit coupling in `scripts/bench_compare.py` while retaining standalone provenance enforcement (`cargo_lock_sha256`, `rustflags`, `rustc_vv`), and added paired positive/negative provenance tests in `tests/memory_footprint_e6.rs`.
