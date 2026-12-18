@@ -23,6 +23,7 @@
 | Step 2 Test Fixes | `bff151d` | `test(v52): strengthen Wave 1 unit tests with 9 reviewer coverage fixes` |
 | Step 4a Docs Sync | `58d0f3c` | `docs(v52,tests): sync E1/E2/E3/E4/README tables, CHANGELOG, v52 ledger, and E6 provenance checks` |
 | Step 4b A/B & Caps | `710218b` | `docs(v52,tests): record Step 4b interleaved A/B results, fix ledger disclosure 5, and update ab_disclosed caps` |
+| Step 5 Closing | `d8b18d5` | `docs(v52,tests): update all_targets ratchet to 4131, complete Step 4b/5 ledger, and fix E6 cap comment` |
 
 ---
 
@@ -159,18 +160,19 @@
 
 ---
 
-## 7. Step 5 Verification & Gate Summary (`710218b` + Closing Commit)
+## 7. Step 5 Verification & Gate Summary (`710218b` / `d8b18d5`)
 
 - **Step 2 test-only commit (`bff151d`):** 9 reviewer coverage fixes strictly inside `#[cfg(test)]` across `huffman_4x.rs`, `tans.rs`, `simd_bitpack.rs`, `compact_2048.rs` (all 4 mutation checks verified FAIL -> byte-for-byte restore).
-- **Test count ratchet (`scripts/gate_baseline.txt`):** `lib_debug = 3342` (`+109`), `lib_release = 3358` (`+109`), `doctests = 231` (`+2`), `all_targets = 4131` (`+206`; updated from `4097` in the closing commit so `make sanity` prints `OK`, not `INCREASE`).
+- **Test count ratchet (`scripts/gate_baseline.txt`):** `lib_debug = 3342` (`+109`), `lib_release = 3358` (`+109`), `doctests = 231` (`+2`), `all_targets = 4131` (`+206`; updated from `4097` in `d8b18d5`, verified `OK` in `target/gate_logs/sanity_closing.log`).
 
-### 7.1 Gate Matrix (`10 / 12` Step 5 Gates PASS; `bench_core` & `bench_competitors` FAIL on Shared-Host DRAM/Steal State — Baselines NOT Re-Recorded)
+### 7.1 Gate Matrix (`10 / 12` Step 5 Gates PASS; `bench_core` & `bench_competitors` FAIL on Valid Quiet Runs — Baselines Unchanged)
 
-All Step 5 gates ran strictly sequentially at `710218b` (`rustc 1.100.1 (20ddd0171 2026-11-25)`), with `make fuzz_smoke` carried from `bff151d` (`src/`, `benches/`, `fuzz/`, and `Cargo.*` unchanged since `bff151d`). All four pre-built benchmark binaries at `710218b` are **byte-for-byte identical** (`sha256`) to the `d0f10f8` binaries that recorded the committed baselines (`v52_bench`: `ca84cc34...`, `e2e_search_bench`: `66a37aa1...`, `core_bench`: `bbd2f309...`, `competitor_bench`: `08a4c30a...`).
+All Step 5 gates ran strictly sequentially (`rustc 1.100.1 (20ddd0171 2026-11-25)`), with `make fuzz_smoke` carried from `bff151d` (`src/`, `benches/`, `fuzz/`, and `Cargo.*` unchanged since `bff151d`). All four pre-built benchmark binaries are **byte-for-byte identical** (`sha256`) to the `d0f10f8` binaries in `target/bench/saved_d0f10f8_bins/` that recorded the committed baselines (`v52_bench`: `ca84cc34...`, `e2e_search_bench`: `66a37aa1...`, `core_bench`: `bbd2f309...`, `competitor_bench`: `08a4c30a...`).
 
 | Gate | Command | Commit | Result | Details & Log |
 |---|---|---|---|---|
-| Sanity (`710218b`) | `make sanity` | `710218b` | **PASS** | `3342/3358/231/4131` (`all_targets` `INCREASE (+34)` before closing commit's `all_targets=4131` ratchet update; re-verified on closing commit in `target/gate_logs/sanity_closing.log`); all 5 static audits + `perf_table.py --check` + `doc_tests.py` PASS (`target/gate_logs/sanity.log`) |
+| Sanity (`710218b`) | `make sanity` | `710218b` | **PASS** | `3342/3358/231/4131` (`all_targets` `INCREASE (+34)` prior to `d8b18d5`); all 5 static audits + `perf_table.py --check` + `doc_tests.py` PASS (`target/gate_logs/sanity.log`) |
+| Sanity (`d8b18d5`) | `make sanity` | `d8b18d5` | **PASS** | `3342/3358/231/4131`, all `OK` including `all_targets = 4131 OK` (`load1 = 3.32 -> 4.51`; `target/gate_logs/sanity_closing.log`) |
 | MSRV 1.95 | `cargo +1.95 check --locked --all-features` | `710218b` | **PASS** | Clean check in `3.00s` (`target/gate_logs/msrv_1_95.log`) |
 | Security Audit | `make audit` | `710218b` | **PASS** | `cargo audit` (2 allowed advisories: `RUSTSEC-2025-0141` `bincode 1.3.3`, `RUSTSEC-2026-0253` `lru 0.16.4`; yanked `pin-project-lite` cleared) + `cargo deny check` ok (`target/gate_logs/audit.log`) |
 | Miri SIMD | `make miri_simd` | `710218b` | **PASS** | `86 passed, 0 failed, 1 ignored` (`bit_ops` 27, `stream_vbyte` 21+1, `simd_bitpack` 4, `simd_search` 34), `0` UB (`target/gate_logs/miri_simd.log`) |
@@ -181,30 +183,44 @@ All Step 5 gates ran strictly sequentially at `710218b` (`rustc 1.100.1 (20ddd01
 | Fuzz Smoke | `make fuzz_smoke` (13 targets × 60s) | `bff151d` | **PASS** | `8,251,098` total runs, `1024 MiB` RSS/malloc cap, `0` crashes/leaks/OOMs (`src/`, `benches/`, `fuzz/`, `Cargo.*` unchanged since `bff151d`) |
 | `bench_v52` | `make bench_v52` | `710218b` | **PASS** | `load1 = 2.37 -> 1.89` (`0` builds); `7` width rows retried (`decode_w24` through retry 5); `0` rows over threshold (`target/gate_logs/bench_v52.log`) |
 | `bench_e2e_search` | `make bench_e2e_search` | `710218b` | **PASS** | `load1 = 2.42 -> 3.79` (`0` builds); `4` Zipora rows retried once (retry 1/3); `0` rows over threshold (`zipora_qps_top10 = 19,128.86`, `-4.76%`, `recall@10 = 1.0`; `target/gate_logs/bench_e2e_search.log`) |
-| `bench_core` | `make bench_core` | `710218b` | **FAIL** | `load1 = 2.69 -> 49.44` (`0` builds at start); `14` rows retried; **`11` DRAM/TLB-bound rows** over `+9%` after 5 retries (`target/gate_logs/bench_core.log`; earlier spiked attempt at `load1 = 2.10 -> 57.71` failed `8` of the same DRAM/TLB rows in `target/gate_logs/bench_core_attempt1_spiked.log`) |
-| `bench_competitors` | `make bench_competitors` | `710218b` | **FAIL** | `load1 = 2.28 -> 52.74` (`0` builds at start); `13` rows retried; **`7` DRAM/TLB-bound rows** over `+9%` after 5 retries (`target/gate_logs/bench_competitors.log`) |
+| `bench_core` | `make bench_core` | `d8b18d5` | **FAIL** *(valid quiet run)* | `load1 = 2.26 -> 3.06`, `peak = 3.31` across `31` 10s samples (`2.30..3.31`), `0` external builds; `15` rows retried; **`9` rows** over `+9.00%` after 5 retries (`target/gate_logs/bench_core.log`; byte-identical `d0f10f8` binary) |
+| `bench_competitors` | `make bench_competitors` | `d8b18d5` | **FAIL** *(valid quiet run)* | `load1 = 2.68 -> 2.84`, `peak = 3.06` across `33` 10s samples (`2.10..3.06`), `0` external builds; `13` rows retried; **`5` Zipora rows** over `+9.00%` after 5 retries alongside `13` third-party `INFO(comp)` rows over threshold (`target/gate_logs/bench_competitors.log`; byte-identical `d0f10f8` binary) |
 
-### 7.2 Step 5 `bench_core` & `bench_competitors` Failing-Row Details (Baselines Unchanged)
+### 7.2 Step 5 `bench_core` & `bench_competitors` Valid Quiet Runs & Void Runs (Baselines Unchanged)
 
-Both failing suites executed **byte-identical `d0f10f8` binaries** (`core_bench` `bbd2f309fe6b158e...`, `competitor_bench` `08a4c30abe7e80d7...`) during an afternoon high-steal / fragmented-memory host window (`vmstat` `st = 12–19%`, `swpd = 21 GiB`, `/proc/buddyinfo Node 0, zone Normal` `o9 = 383`, `o10 = 15`, vs Dec 16 `04:15` baseline `st = 5.0–6.5%`, `o9 = 3740–3891`, `o10 = 768–807`), and both experienced a late non-build load spike (`END_LOAD = 49.44` and `52.74`). Every CPU/L1/L2-bound suite (`elias_fano`, `memory_pools`, `entropy`, `int_codecs`, `radix_sort`, `search_and_scoring`) passed cleanly in both runs, while third-party C/Rust large-memory competitors in `bench_competitors` shifted upward symmetrically (`suffix_crate/construct +22.69%`, `divsufsort_rust/search_query +33.36%`, `cdivsufsort_c/construct +21.28%`, `libsais_c/search_query +30.07%` `INFO(comp)`). Per reviewer policy, baselines were **not** re-recorded.
+**Measured facts across the valid quiet runs and earlier void runs:**
+- Both `core_bench` (`sha256 = bbd2f309fe6b158ecb38316e94f799946c3418a42322f4c08e454e1ca81de47e`) and `competitor_bench` (`sha256 = 08a4c30abe7e80d7906000204a8e1e4a19c0da18fc5b5305ef5983da4c0edd55`) are **byte-identical** to the `d0f10f8` binaries in `target/bench/saved_d0f10f8_bins/` that recorded the committed baselines.
+- In the valid quiet `bench_competitors` run (`target/gate_logs/bench_competitors.log`, `load1 = 2.10..3.06`, `0` external builds), **`13` third-party `INFO(comp)` rows** also ended over their `+9.00%` threshold alongside the `5` Zipora rows (`rank_select/sucds_rank9sel/select0 +12.55%`, `rank_select/vers_vecs_rsvec/select0 +9.99%`, `tries/fst/random_16b/{build_sorted +14.69%, lookup +13.38%}`, `tries/radix_trie/random_16b/lookup +10.88%`, `hash_maps/hashbrown_ahash/{get_u64 +18.49%, get_str16 +10.92%}`, `hash_maps/std/{get_u64 +31.21%, insert_str16 +11.39%, get_str16 +16.49%}`, `suffix_array/suffix_crate/{construct +17.19%, search_query +9.12%}`, `suffix_array/libsais_c/search_query +9.39%`).
+- Logged host observations at start of the two valid runs (recorded directly in `START_VMSTAT` / `START_BUDDYINFO` lines of the gate logs):
+  - `bench_core.log`: `vmstat` `st = 10%`, `swpd = 20,884,024 KiB`; `/proc/buddyinfo Node 0, zone Normal` `o9 = 366`, `o10 = 17`.
+  - `bench_competitors.log`: `vmstat` `st = 18%`, `swpd = 20,759,356 KiB`; `/proc/buddyinfo Node 0, zone Normal` `o9 = 375`, `o10 = 16`.
+- Per reviewer policy, baselines were **not** re-recorded.
 
-- **`make bench_core` (`target/gate_logs/bench_core.log`, `START_LOAD = 2.69`, `END_LOAD = 49.44`, `14` rows retried, `11` rows over `+9.00%` after 5 retries):**
-  - `rank_select/interleaved256/select0`: base `142.3950`, best `156.9808 ns/op` (`+10.24%`); init `156.981`, r1..r5 `175.242 / 168.699 / 171.392 / 176.442 / 161.949`
-  - `rank_select/se256/select0`: base `143.7680`, best `157.0144 ns/op` (`+9.21%`); init `162.101`, r1..r5 `157.014 / 158.918 / 161.882 / 157.886 / 158.379`
-  - `tries/dat/url_paths/lookup`: base `614.2400`, best `701.5250 ns/op` (`+14.21%`); init `719.778`, r1..r5 `721.505 / 708.812 / 707.753 / 701.525 / 718.708`
-  - `tries/cspp/url_paths/lookup`: base `429.5860`, best `483.7938 ns/op` (`+12.62%`); init `506.446`, r1..r5 `483.794 / 492.838 / 499.276 / 517.874 / 495.684`
-  - `tries/dat/shared_prefix/lookup`: base `332.1900`, best `371.9725 ns/op` (`+11.98%`); init `371.973`, r1..r5 `381.158 / 372.413 / 387.478 / 379.480 / 372.638`
-  - `tries/cspp/shared_prefix/lookup`: base `331.0622`, best `366.7082 ns/op` (`+10.77%`); init `399.170`, r1..r5 `400.846 / 382.138 / 405.476 / 388.566 / 366.708`
-  - `hash_maps/zipora_hash_map/get_u64`: base `73.2328`, best `86.2775 ns/op` (`+17.81%`); init `93.565`, r1..r5 `86.278 / 91.483 / 91.770 / 97.267 / 92.638`
-  - `hash_maps/zipora_hash_map/insert_str16`: base `50.5250`, best `56.0075 ns/op` (`+10.85%`); init `56.008`, r1..r5 `58.167 / 59.023 / 57.362 / 57.165 / 58.510`
-  - `hash_maps/zipora_hash_map/get_str16`: base `103.1775`, best `123.8273 ns/op` (`+20.01%`); init `126.442`, r1..r5 `123.827 / 137.740 / 131.690 / 124.308 / 131.003`
-  - `suffix_array/construct`: base `80.7949`, best `89.7774 ns/byte` (`+11.12%`); init `93.084`, r1..r5 `101.940 / 93.740 / 109.026 / 100.018 / 89.777`
-  - `suffix_array/search_query`: base `983.6300`, best `1153.5400 ns/op` (`+17.27%`); init `1179.490`, r1..r5 `1153.540 / 1332.800 / 1184.900 / 1182.260 / 1246.810`
-- **`make bench_competitors` (`target/gate_logs/bench_competitors.log`, `START_LOAD = 2.28`, `END_LOAD = 52.74`, `13` rows retried, `7` rows over `+9.00%` after 5 retries):**
-  - `tries/cspp/shared_prefix/lookup`: base `168.4050`, best `183.7925 ns/op` (`+9.14%`); init `232.530`, r1..r5 `216.028 / 183.792 / 192.860 / 222.915 / 204.018`
-  - `hash_maps/zipora_hash_map/get_u64`: base `59.6675`, best `67.5673 ns/op` (`+13.24%`); init `72.388`, r1..r5 `71.655 / 70.367 / 67.567 / 72.770 / 71.570`
-  - `hash_maps/gold_hash_map/get_u64`: base `93.0200`, best `107.3025 ns/op` (`+15.35%`); init `110.200`, r1..r5 `112.228 / 113.170 / 111.270 / 107.302 / 116.422`
-  - `hash_maps/gold_hash_map/insert_str16`: base `138.1825`, best `154.2075 ns/op` (`+11.60%`); init `211.775`, r1..r5 `185.230 / 191.895 / 154.208 / 194.075 / 164.710`
-  - `hash_maps/gold_hash_map/get_str16`: base `256.5050`, best `292.4675 ns/op` (`+14.02%`); init `311.890`, r1..r5 `304.688 / 305.530 / 292.467 / 310.890 / 306.070`
-  - `suffix_array/construct`: base `73.4332`, best `83.8828 ns/byte` (`+14.23%`); init `83.883`, r1..r5 `109.191 / 98.877 / 112.301 / 106.623 / 107.467`
-  - `suffix_array/search_query`: base `982.2600`, best `1077.7900 ns/op` (`+9.73%`); init `1172.520`, r1..r5 `1140.530 / 1077.790 / 1243.120 / 1169.870 / 1220.790`
+**Valid quiet runs (`start load1 < 3.0`, `peak load1 < 4.0` across all 10-second samples, `0` external builds):**
+
+- **`make bench_core` (`d8b18d5`, `target/gate_logs/bench_core.log`, `load1`: start `2.26`, 31 samples `2.30..3.31`, end `3.06`, `peak = 3.31`, `0` external builds, `15` rows retried, `9` rows over `+9.00%` after 5 retries):**
+  - `rank_select/interleaved256/select0`: base `142.3950`, best `164.4320 ns/op` (`+15.48%`); init `164.560`, r1..r5 `170.896 / 164.432 / 166.048 / 167.474 / 170.134`
+  - `tries/dat/url_paths/lookup`: base `614.2400`, best `671.5325 ns/op` (`+9.33%`); init `720.690`, r1..r5 `727.837 / 671.533 / 737.418 / 777.460 / 711.878`
+  - `tries/cspp/url_paths/lookup`: base `429.5860`, best `469.9640 ns/op` (`+9.40%`); init `515.312`, r1..r5 `522.232 / 469.964 / 480.190 / 484.704 / 494.346`
+  - `tries/cspp/shared_prefix/lookup`: base `331.0622`, best `378.2120 ns/op` (`+14.24%`); init `388.758`, r1..r5 `378.212 / 379.800 / 387.220 / 406.778 / 397.258`
+  - `hash_maps/zipora_hash_map/get_u64`: base `73.2328`, best `80.4750 ns/op` (`+9.89%`); init `90.698`, r1..r5 `92.270 / 84.213 / 80.475 / 98.267 / 95.585`
+  - `hash_maps/zipora_hash_map/insert_str16`: base `50.5250`, best `55.6450 ns/op` (`+10.13%`); init `77.795`, r1..r5 `56.650 / 56.500 / 63.307 / 55.645 / 58.748`
+  - `hash_maps/zipora_hash_map/get_str16`: base `103.1775`, best `117.9225 ns/op` (`+14.29%`); init `134.305`, r1..r5 `127.165 / 117.922 / 127.142 / 120.760 / 129.803`
+  - `suffix_array/construct`: base `80.7949`, best `103.2949 ns/byte` (`+27.85%`); init `110.863`, r1..r5 `104.469 / 107.423 / 108.307 / 115.884 / 103.295`
+  - `suffix_array/search_query`: base `983.6300`, best `1077.0500 ns/op` (`+9.50%`); init `1182.551`, r1..r5 `1131.070 / 1154.650 / 1208.610 / 1200.420 / 1077.050`
+- **`make bench_competitors` (`d8b18d5`, `target/gate_logs/bench_competitors.log`, `load1`: start `2.68`, 33 samples `2.10..3.06`, end `2.84`, `peak = 3.06`, `0` external builds, `13` rows retried, `5` Zipora rows over `+9.00%` after 5 retries):**
+  - `tries/cspp/shared_prefix/lookup`: base `168.4050`, best `190.8400 ns/op` (`+13.32%`); init `199.290`, r1..r5 `195.972 / 193.615 / 190.840 / 208.958 / 202.798`
+  - `hash_maps/zipora_hash_map/get_u64`: base `59.6675`, best `65.4175 ns/op` (`+9.64%`); init `69.802`, r1..r5 `69.297 / 71.093 / 72.683 / 65.418 / 67.260`
+  - `hash_maps/gold_hash_map/get_u64`: base `93.0200`, best `102.0575 ns/op` (`+9.72%`); init `104.450`, r1..r5 `106.495 / 105.007 / 111.032 / 107.835 / 102.058`
+  - `hash_maps/gold_hash_map/get_str16`: base `256.5050`, best `280.2875 ns/op` (`+9.27%`); init `288.067`, r1..r5 `300.685 / 292.920 / 280.288 / 294.280 / 289.095`
+  - `suffix_array/construct`: base `73.4332`, best `88.6673 ns/byte` (`+20.75%`); init `89.877`, r1..r5 `88.667 / 91.185 / 103.798 / 97.064 / 89.015`
+
+**Void runs (`load1 >= 4.0` during run; logs preserved under `target/gate_logs/`):**
+- `bench_core` (3 void runs):
+  - `target/gate_logs/bench_core_attempt1_spiked.log` (`710218b`): `load1 = 2.10 -> 57.71` (`8` rows failed)
+  - `target/gate_logs/bench_core_void2_spiked.log` (`710218b`): `load1 = 2.69 -> 49.44` (`11` rows failed)
+  - `target/gate_logs/bench_core_void3_peak6_31.log` (`d8b18d5`): `load1 = 2.38 -> 4.00`, `peak = 6.31`, `0` external builds (`7` rows failed)
+- `bench_competitors` (3 void runs):
+  - `target/gate_logs/bench_competitors_void1_spiked.log` (`710218b`): `load1 = 2.28 -> 52.74` (`7` Zipora rows failed; `25` third-party `INFO(comp)` rows over threshold)
+  - `target/gate_logs/bench_competitors_void_20261218_114508_peak68.36.log` (`d8b18d5`): `load1 = 2.97 -> 20.92`, `peak = 68.36`, `0` external builds (`8` Zipora rows failed)
+  - `target/gate_logs/bench_competitors_void_20261218_115956_peak9.84.log` (`d8b18d5`): `load1 = 2.22 -> 9.84`, `peak = 9.84`, `0` external builds (`5` Zipora rows failed)
