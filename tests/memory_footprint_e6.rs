@@ -1332,13 +1332,14 @@ fn test_s54_r2_s57_r1_quiet_min_of_3_baselines_match_88e68ad_with_ab_caps() {
 
         let e4 = std::fs::read_to_string(manifest_dir.join("docs/review/e4.md"))
             .expect("read docs/review/e4.md");
-        // Post-v5.1.0 Rust 1.100.1 / LLVM 23.1.5 re-baseline (`0664ad6` / `02e6df9`, S54-R2
-        // per-row min over 3 quiet passes per suite): 250/268 rows (93.3%) across all 3 suites
-        // are strictly <= +5.0% vs 88e68ad (78/80 core_bench, 7/7 e2e_search, 165/181
-        // competitor_bench). The 18 rows > +5.0% vs 88e68ad (2 `bm25_score_single` REL-R1 LLVM 23
-        // StackColoring/SCB rows, 3 Task 3.0 Step 5 `sa_equal_range` harness-equalization rows,
-        // and 13 compiler/DRAM-2D-EPT rows affecting both Zipora and third-party crates
-        // symmetrically) are documented in docs/review/e4.md §2.4.
+        // Post-v5.1.1 Stage A re-baseline (`d0f10f8` / `829022f`, Rust 1.100.1 / LLVM 23.1.5 +
+        // `zstd-sys 2.2.0+zstd.1.6.0`, S54-R2 per-row min over 3 quiet passes per suite):
+        // 259/268 rows (96.6%) across all 3 suites are strictly <= +5.0% vs 88e68ad (79/80
+        // core_bench, 7/7 e2e_search, 173/181 competitor_bench). The remaining rows > +5.0% vs
+        // 88e68ad (2 `bm25_score_single` REL-R1 LLVM 23 StackColoring/SCB rows, 3 Task 3.0 Step 5
+        // `sa_equal_range` harness-equalization rows, `zstd_fse/decode_64kib` from upstream
+        // zstd 1.5.7 -> 1.6.0, and session/compiler/DRAM rows verified via Step 4b interleaved
+        // A/B runs) are documented in docs/review/e4.md §2.4 and docs/review/v52_wave0_wave1.md §6.
         let ab_disclosed: &[(&str, f64)] = &[
             ("core_bench:entropy/huffman_o2/encode_64kib", 8.0),
             ("core_bench:search_and_scoring/bm25_score_single", 18.0),
@@ -1352,7 +1353,8 @@ fn test_s54_r2_s57_r1_quiet_min_of_3_baselines_match_88e68ad_with_ab_caps() {
             ("competitor_bench:hash_maps/gold_hash_map/insert_str16", 8.5),
             ("competitor_bench:hash_maps/hashbrown_ahash/get_u64", 26.5),
             ("competitor_bench:memory_pools/jemalloc/alloc_free_1t", 6.5),
-            ("competitor_bench:entropy/huffman_o2/encode_64kib", 8.0),
+            ("competitor_bench:entropy/huffman_o2/encode_64kib", 8.5),
+            ("competitor_bench:entropy/zstd_fse/decode_64kib", 9.0),
             (
                 "competitor_bench:entropy/huffman_compress/decode_64kib",
                 7.0,
@@ -1367,7 +1369,7 @@ fn test_s54_r2_s57_r1_quiet_min_of_3_baselines_match_88e68ad_with_ab_caps() {
             ),
             (
                 "competitor_bench:suffix_array/libsais_c/search_query",
-                126.0,
+                131.0,
             ),
             (
                 "competitor_bench:search_and_scoring/bm25_score_single",
