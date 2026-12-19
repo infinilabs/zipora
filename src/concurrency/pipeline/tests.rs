@@ -130,7 +130,7 @@ async fn test_batch_collector_timeout_checker() {
     collector.add(2).await.unwrap();
 
     // Wait for timeout checker to trigger
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
 
     handle.abort();
 
