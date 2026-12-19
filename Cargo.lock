@@ -2091,9 +2091,9 @@ checksum = "6a02e4885ed3bc0f2de90ea6dd45ebcbb66dacffe03547fadbb0eeae2770887d"
 
 [[package]]
 name = "voracious_radix_sort"
-version = "1.2.2"
+version = "2.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a26840011ddd3172ced523e372fc18d141e68f3b72a17312e51c5fb80b13fe78"
+checksum = "ca22e3405e70f4c82ea0fc7684e9be5146e6f6a5a257f461050063c23b4acfd3"
 
 [[package]]
 name = "wait-timeout"
