@@ -24,6 +24,8 @@
 | Step 4a Docs Sync | `58d0f3c` | `docs(v52,tests): sync E1/E2/E3/E4/README tables, CHANGELOG, v52 ledger, and E6 provenance checks` |
 | Step 4b A/B & Caps | `710218b` | `docs(v52,tests): record Step 4b interleaved A/B results, fix ledger disclosure 5, and update ab_disclosed caps` |
 | Step 5 Closing | `d8b18d5` | `docs(v52,tests): update all_targets ratchet to 4131, complete Step 4b/5 ledger, and fix E6 cap comment` |
+| Step 5 Quiet Runs | `62bcbb7` | `docs(v52): record valid quiet bench_core/bench_competitors runs, void runs, and remove unmeasured cause labels` |
+| Flaky Test Fix | `90888b9` | `test(concurrency): widen test_batch_collector_timeout_checker sleep from 100ms to 500ms` |
 
 ---
 
@@ -91,7 +93,7 @@
 
 ## 5. Required Disclosures
 
-1. **Single-commit recording departure from `plan.md:948`:** All four suites (`core_bench`, `competitor_bench`, `e2e_search`, and `v52_bench`) were recorded at `d0f10f8` (`ae2c87e`, `829022f`), departing from `plan.md:948` / Part I §1 which placed the three historical suites at `e39ba8d`. All four committed baselines share identical `git_commit = d0f10f8`, `cargo_lock_sha256`, `rustc_vv`, and `rustflags`.
+1. **Single-commit recording departure from `plan.md:948`:** All four suites (`core_bench`, `competitor_bench`, `e2e_search`, and `v52_bench`) were recorded at `d0f10f8` (`ae2c87e`, `829022f`), departing from `plan.md:948` / Part I §1 which placed the three historical suites at `e39ba8d` (explicitly approved by `binwu` on `2026-12-19`). All four committed baselines share identical `git_commit = d0f10f8`, `cargo_lock_sha256`, `rustc_vv`, and `rustflags`.
 2. **Three recording sessions (all timestamps `+08:00`):** The 12 kept passes spanned three quiet windows rather than one uninterrupted session due to external build contention on shared host `bindiego`:
    - `v52_bench` (3 passes): **2026-12-14 `22:01`** (`load1 = 1.61..2.29`, peak `2.34`, `0` external builds).
    - `competitor_bench` (3 kept passes; 2 noisy passes at peak `6.37` and `4.11` discarded): **2026-12-15 `08:30–08:53`** (`load1 = 2.10..2.84`, peak `3.81`, `st = 7–8%`, `0` external builds).
@@ -107,8 +109,8 @@
 6. **`hash_maps/gold_hash_map/insert_u64` attribution:** The `+5.62%` delta vs `0664ad6` (`72.4650 -> 76.5350 ns/op`, `+4.63%` vs `3731290`) is **session variance**, not code layout: the identical `core_bench-be4c60f4e028ab19` binary measured `[72.7, 70.3, 74.9]` ns on Dec 14 and `[81.2, 76.5, 81.7]` ns on Dec 16 (`76.5350 ns/op` committed baseline).
 7. **`Huffman4x` 8 KiB two-symbol decode table (`dtable2`):** `src/entropy/huffman_4x.rs:33, 801-816` builds an `8 KiB` two-symbol `dtable2` (`[u32; 2048]`) alongside the `4 KiB` single-symbol `dtable` (`[u16; 2048]`) for fast 2-symbol-per-lookup decoding (`decode_4x2_fast_loop`). `plan.md:177` and the module's top doc comment describe only the `4 KiB` table.
 8. **Noisy multi-width gated rows (`decode_w{8,17,24,31}`):** Four ordinary gated width rows in `v52_bench.json` varied `12.2%–31.5%` across the 3 kept passes (`decode_w24 +31.46%`, `decode_w31 +23.79%`, `decode_w8 +13.13%`, `decode_w17 +12.20%`) against their `9.0%` gate (`make bench_v52` retries failing rows up to 5 times). If `make bench_v52` ever fails on them after retries, lengthen the measurement bursts for those rows and re-record `v52_bench.json` only.
-9. **`plan.md` divergence:** Untracked working plan `plan.md` does not reflect post-review Wave 1 refinements (packed `L2Entry(u64)` branchless `rank1` in `compact_2048.rs`, `dtable2` 2-symbol fast loop in `huffman_4x.rs`, and consolidated `d0f10f8` recording order). **Committed code (`a8bb608..HEAD`) is the authoritative source of truth for Stage A** (pending user decision on whether to also update untracked `plan.md`).
-10. **Pre-existing untouched flaky test under parallel load:** During Step 3's initial parallel `--release --lib --all-features` run (`loadavg ~30–39`), untouched `concurrency::pipeline::tests::test_batch_collector_timeout_checker` (`src/concurrency/pipeline/tests.rs:116-140`; `git log 82cb1e7..HEAD -- src/concurrency/` is empty) failed once (`left: 0, right: 1`; 50 ms timeout vs 100 ms sleep / ~37 ms margin). Immediate standalone (`1/1`) and full `--release --lib --all-features` (`3358 passed; 0 failed`) re-runs passed cleanly. Step 5 runs all gates strictly sequentially to avoid self-induced host load.
+9. **`plan.md` divergence:** Untracked working plan `plan.md` does not reflect post-review Wave 1 refinements (packed `L2Entry(u64)` branchless `rank1` in `compact_2048.rs`, `dtable2` 2-symbol fast loop in `huffman_4x.rs`, and consolidated `d0f10f8` recording order). **Committed code (`a8bb608..HEAD`) is the authoritative source of truth for Stage A** (confirmed by `binwu` on `2026-12-19`; untracked `plan.md` left as-is).
+10. **Pre-existing flaky test under parallel load:** During Step 3's initial parallel `--release --lib --all-features` run (`loadavg ~30–39`), untouched `concurrency::pipeline::tests::test_batch_collector_timeout_checker` (`src/concurrency/pipeline/tests.rs:116-140`) failed once (`left: 0, right: 1`; 50 ms timeout vs 100 ms sleep / ~37 ms margin). Immediate standalone (`1/1`) and full `--release --lib --all-features` (`3358 passed; 0 failed`) re-runs passed cleanly, and it passed in all sequential Step 5 `make sanity` runs. On `2026-12-19`, per `binwu`'s decision, commit `90888b9` widened the test sleep from `100 ms` to `500 ms` in a separate one-line test-only commit.
 
 ---
 
@@ -165,14 +167,15 @@
 - **Step 2 test-only commit (`bff151d`):** 9 reviewer coverage fixes strictly inside `#[cfg(test)]` across `huffman_4x.rs`, `tans.rs`, `simd_bitpack.rs`, `compact_2048.rs` (all 4 mutation checks verified FAIL -> byte-for-byte restore).
 - **Test count ratchet (`scripts/gate_baseline.txt`):** `lib_debug = 3342` (`+109`), `lib_release = 3358` (`+109`), `doctests = 231` (`+2`), `all_targets = 4131` (`+206`; updated from `4097` in `d8b18d5`, verified `OK` in `target/gate_logs/sanity_closing.log`).
 
-### 7.1 Gate Matrix (`10 / 12` Step 5 Gates PASS; `bench_core` & `bench_competitors` FAIL on Valid Quiet Runs — Baselines Unchanged)
+### 7.1 Gate Matrix (`10 / 12` Step 5 Gates PASS; `bench_core` & `bench_competitors` Waived by User — Baselines Unchanged)
 
-All Step 5 gates ran strictly sequentially (`rustc 1.100.1 (20ddd0171 2026-11-25)`), with `make fuzz_smoke` carried from `bff151d` (`src/`, `benches/`, `fuzz/`, and `Cargo.*` unchanged since `bff151d`). All four pre-built benchmark binaries are **byte-for-byte identical** (`sha256`) to the `d0f10f8` binaries in `target/bench/saved_d0f10f8_bins/` that recorded the committed baselines (`v52_bench`: `ca84cc34...`, `e2e_search_bench`: `66a37aa1...`, `core_bench`: `bbd2f309...`, `competitor_bench`: `08a4c30a...`).
+All Step 5 gates ran strictly sequentially (`rustc 1.100.1 (20ddd0171 2026-11-25)`), with `make fuzz_smoke` carried from `bff151d` (`src/` non-test code, `benches/`, `fuzz/`, and `Cargo.*` unchanged since `bff151d`; `90888b9` edits only `#[cfg(test)]` `src/concurrency/pipeline/tests.rs:133`). All four pre-built benchmark binaries are **byte-for-byte identical** (`sha256`) to the `d0f10f8` binaries in `target/bench/saved_d0f10f8_bins/` that recorded the committed baselines (`v52_bench`: `ca84cc34...`, `e2e_search_bench`: `66a37aa1...`, `core_bench`: `bbd2f309...`, `competitor_bench`: `08a4c30a...`).
 
 | Gate | Command | Commit | Result | Details & Log |
 |---|---|---|---|---|
 | Sanity (`710218b`) | `make sanity` | `710218b` | **PASS** | `3342/3358/231/4131` (`all_targets` `INCREASE (+34)` prior to `d8b18d5`); all 5 static audits + `perf_table.py --check` + `doc_tests.py` PASS (`target/gate_logs/sanity.log`) |
 | Sanity (`d8b18d5`) | `make sanity` | `d8b18d5` | **PASS** | `3342/3358/231/4131`, all `OK` including `all_targets = 4131 OK` (`load1 = 3.32 -> 4.51`; `target/gate_logs/sanity_closing.log`) |
+| Sanity (`62bcbb7`) | `make sanity` | `62bcbb7` | **PASS** | `3342/3358/231/4131`, all `OK` (`load1 = 1.48 -> 36.87`; `target/gate_logs/sanity_docs_closing.log`) |
 | MSRV 1.95 | `cargo +1.95 check --locked --all-features` | `710218b` | **PASS** | Clean check in `3.00s` (`target/gate_logs/msrv_1_95.log`) |
 | Security Audit | `make audit` | `710218b` | **PASS** | `cargo audit` (2 allowed advisories: `RUSTSEC-2025-0141` `bincode 1.3.3`, `RUSTSEC-2026-0253` `lru 0.16.4`; yanked `pin-project-lite` cleared) + `cargo deny check` ok (`target/gate_logs/audit.log`) |
 | Miri SIMD | `make miri_simd` | `710218b` | **PASS** | `86 passed, 0 failed, 1 ignored` (`bit_ops` 27, `stream_vbyte` 21+1, `simd_bitpack` 4, `simd_search` 34), `0` UB (`target/gate_logs/miri_simd.log`) |
@@ -180,13 +183,15 @@ All Step 5 gates ran strictly sequentially (`rustc 1.100.1 (20ddd0171 2026-11-25
 | No-Default Lib Tests | `cargo test --locked --no-default-features --lib` | `710218b` | **PASS** | `2993 passed, 0 failed, 5 ignored` (`target/gate_logs/no_default_features_lib.log`) |
 | Feature Matrix | `make feature_matrix` | `710218b` | **PASS** | All feature combinations + MSRV check PASS (`target/gate_logs/feature_matrix.log`) |
 | `v52_bench` Smoke | `cargo bench --locked --bench v52_bench -- --smoke` | `710218b` | **PASS** | `37` benchmarks (`20` comparisons) in `4.63s` (`target/gate_logs/v52_smoke.log`) |
-| Fuzz Smoke | `make fuzz_smoke` (13 targets × 60s) | `bff151d` | **PASS** | `8,251,098` total runs, `1024 MiB` RSS/malloc cap, `0` crashes/leaks/OOMs (`src/`, `benches/`, `fuzz/`, `Cargo.*` unchanged since `bff151d`) |
+| Fuzz Smoke | `make fuzz_smoke` (13 targets × 60s) | `bff151d` | **PASS** | `8,251,098` total runs, `1024 MiB` RSS/malloc cap, `0` crashes/leaks/OOMs (`src/` non-test code, `benches/`, `fuzz/`, `Cargo.*` unchanged since `bff151d`) |
 | `bench_v52` | `make bench_v52` | `710218b` | **PASS** | `load1 = 2.37 -> 1.89` (`0` builds); `7` width rows retried (`decode_w24` through retry 5); `0` rows over threshold (`target/gate_logs/bench_v52.log`) |
 | `bench_e2e_search` | `make bench_e2e_search` | `710218b` | **PASS** | `load1 = 2.42 -> 3.79` (`0` builds); `4` Zipora rows retried once (retry 1/3); `0` rows over threshold (`zipora_qps_top10 = 19,128.86`, `-4.76%`, `recall@10 = 1.0`; `target/gate_logs/bench_e2e_search.log`) |
-| `bench_core` | `make bench_core` | `d8b18d5` | **FAIL** *(valid quiet run)* | `load1 = 2.26 -> 3.06`, `peak = 3.31` across `31` 10s samples (`2.30..3.31`), `0` external builds; `15` rows retried; **`9` rows** over `+9.00%` after 5 retries (`target/gate_logs/bench_core.log`; byte-identical `d0f10f8` binary) |
-| `bench_competitors` | `make bench_competitors` | `d8b18d5` | **FAIL** *(valid quiet run)* | `load1 = 2.68 -> 2.84`, `peak = 3.06` across `33` 10s samples (`2.10..3.06`), `0` external builds; `13` rows retried; **`5` Zipora rows** over `+9.00%` after 5 retries alongside `13` third-party `INFO(comp)` rows over threshold (`target/gate_logs/bench_competitors.log`; byte-identical `d0f10f8` binary) |
+| `bench_core` | `make bench_core` | `d8b18d5` | **WAIVED** *(valid quiet run failed; waived by `binwu` 2026-12-19)* | `load1 = 2.26 -> 3.06`, `peak = 3.31` across `31` 10s samples (`2.30..3.31`), `0` external builds; `15` rows retried; **`9` rows** over `+9.00%` after 5 retries (`target/gate_logs/bench_core.log`; byte-identical `d0f10f8` binary) |
+| `bench_competitors` | `make bench_competitors` | `d8b18d5` | **WAIVED** *(valid quiet run failed; waived by `binwu` 2026-12-19)* | `load1 = 2.68 -> 2.84`, `peak = 3.06` across `33` 10s samples (`2.10..3.06`), `0` external builds; `13` rows retried; **`5` Zipora rows** over `+9.00%` after 5 retries alongside `13` third-party `INFO(comp)` rows over threshold (`target/gate_logs/bench_competitors.log`; byte-identical `d0f10f8` binary) |
 
-### 7.2 Step 5 `bench_core` & `bench_competitors` Valid Quiet Runs & Void Runs (Baselines Unchanged)
+### 7.2 Step 5 `bench_core` & `bench_competitors` Waiver, Valid Quiet Runs & Void Runs (Baselines Unchanged)
+
+**User waiver (`binwu`, `2026-12-19 11:27 +08:00`):** `make bench_core` and `make bench_competitors` are waived for this Stage A push (departing from the plan rule requiring all final benchmark gates to pass), leaving the committed `829022f` baselines untouched, on three measured grounds: (1) **byte-identical binaries** — the binaries that ran (`core_bench-be4c60f4e028ab19`, `sha256 = bbd2f309fe6b158ecb38316e94f799946c3418a42322f4c08e454e1ca81de47e`; `competitor_bench-b5fa5199f34dd1a6`, `sha256 = 08a4c30abe7e80d7906000204a8e1e4a19c0da18fc5b5305ef5983da4c0edd55`) are byte-identical to the `d0f10f8` binaries in `target/bench/saved_d0f10f8_bins/` that recorded the baselines; (2) **same slowdown on the pre-Wave-1 binary** — in the Step 4b interleaved A/B (`target/bench/step4b_ab/summary.json`, §6), `suffix_array/construct` measured `105.6517 ns/byte` on `82cb1e7-dirty` and `107.4618 ns/byte` on `d0f10f8`, vs `79.6378 ns/byte` on `82cb1e7-dirty` on Dec 9 and `80.7949 ns/byte` in the `d0f10f8` baseline (both about `33%` slower in the current host state); and (3) **same slowdown on third-party code** — in the counted quiet `bench_competitors` run (`load1 = 2.10..3.06`, `0` external builds), `13` third-party `INFO(comp)` rows also ended over their `+9.00%` threshold (e.g., `hash_maps/std/get_u64` `+31.21%`, `hash_maps/hashbrown_ahash/get_u64` `+18.49%`, `suffix_array/suffix_crate/construct` `+17.19%`) alongside the `5` Zipora rows (`suffix_array/construct` `+20.75%`), and `9` rows ended over `+9.00%` in the counted quiet `bench_core` run (`load1 = 2.30..3.31`; `suffix_array/construct` `+27.85%`).
 
 **Measured facts across the valid quiet runs and earlier void runs:**
 - Both `core_bench` (`sha256 = bbd2f309fe6b158ecb38316e94f799946c3418a42322f4c08e454e1ca81de47e`) and `competitor_bench` (`sha256 = 08a4c30abe7e80d7906000204a8e1e4a19c0da18fc5b5305ef5983da4c0edd55`) are **byte-identical** to the `d0f10f8` binaries in `target/bench/saved_d0f10f8_bins/` that recorded the committed baselines.
@@ -216,10 +221,11 @@ All Step 5 gates ran strictly sequentially (`rustc 1.100.1 (20ddd0171 2026-11-25
   - `suffix_array/construct`: base `73.4332`, best `88.6673 ns/byte` (`+20.75%`); init `89.877`, r1..r5 `88.667 / 91.185 / 103.798 / 97.064 / 89.015`
 
 **Void runs (`load1 >= 4.0` during run; logs preserved under `target/gate_logs/`):**
-- `bench_core` (3 void runs):
+- `bench_core` (4 void runs):
   - `target/gate_logs/bench_core_attempt1_spiked.log` (`710218b`): `load1 = 2.10 -> 57.71` (`8` rows failed)
   - `target/gate_logs/bench_core_void2_spiked.log` (`710218b`): `load1 = 2.69 -> 49.44` (`11` rows failed)
   - `target/gate_logs/bench_core_void3_peak6_31.log` (`d8b18d5`): `load1 = 2.38 -> 4.00`, `peak = 6.31`, `0` external builds (`7` rows failed)
+  - `target/gate_logs/bench_core_void_20261218_192030_peak64.99.log` (`62bcbb7`, `03:13 +08:00` optional try): `load1 = 2.37 -> 64.99`, `peak = 64.99`, `0` external builds (`11` rows failed)
 - `bench_competitors` (3 void runs):
   - `target/gate_logs/bench_competitors_void1_spiked.log` (`710218b`): `load1 = 2.28 -> 52.74` (`7` Zipora rows failed; `25` third-party `INFO(comp)` rows over threshold)
   - `target/gate_logs/bench_competitors_void_20261218_114508_peak68.36.log` (`d8b18d5`): `load1 = 2.97 -> 20.92`, `peak = 68.36`, `0` external builds (`8` Zipora rows failed)
