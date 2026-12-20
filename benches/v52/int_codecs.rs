@@ -39,7 +39,10 @@ pub fn bench_v52_int_codecs(
             "int_codecs/simd_bitpack256_bits_per_int",
             ((bp_stream.data.len() + bp_stream.widths.len()) as f64 * 8.0) / (n as f64),
         );
-        let mut bp_out = vec![0u32; n];
+        let mut bp_out_backing = vec![0u32; n + 15];
+        let bp_out_off = bp_out_backing.as_ptr().align_offset(64);
+        let bp_out = &mut bp_out_backing[bp_out_off..bp_out_off + n];
+        assert!(bp_out.as_ptr().addr().is_multiple_of(64));
 
         measure_bench(
             records,
@@ -60,7 +63,7 @@ pub fn bench_v52_int_codecs(
             svb_into_params,
             || {
                 for _ in 0..32usize {
-                    let decoded = black_box(&bp_stream).decode_into(&mut bp_out).unwrap();
+                    let decoded = black_box(&bp_stream).decode_into(bp_out).unwrap();
                     black_box(decoded);
                 }
             },
@@ -87,7 +90,10 @@ pub fn bench_v52_int_codecs(
         w_params.warmup_calls = 4;
         w_params.trials = 11;
         w_params.bursts_per_trial = 8;
-        let mut w_out = vec![0u32; w_elems];
+        let mut w_out_backing = vec![0u32; w_elems + 15];
+        let w_out_off = w_out_backing.as_ptr().align_offset(64);
+        let w_out = &mut w_out_backing[w_out_off..w_out_off + w_elems];
+        assert!(w_out.as_ptr().addr().is_multiple_of(64));
         for w in [1u8, 4, 8, 13, 17, 24, 31] {
             let mask = (1u32 << w) - 1;
             let raw_w: Vec<u32> = (0..w_elems)
@@ -98,7 +104,7 @@ pub fn bench_v52_int_codecs(
             let row_name = format!("int_codecs/simd_bitpack256/decode_w{w}");
             measure_bench(records, "int_codecs", &row_name, "ns/int", w_params, || {
                 for _ in 0..128usize {
-                    let decoded = black_box(&stream_w).decode_into(&mut w_out).unwrap();
+                    let decoded = black_box(&stream_w).decode_into(w_out).unwrap();
                     black_box(decoded);
                 }
             });
@@ -164,7 +170,10 @@ fn bench_bitpacker_impl<B: BitPacker>(
         &format!("int_codecs/{label_key}_bits_per_int"),
         ((bp_compressed.len() + bp_num_bits.len()) as f64 * 8.0) / (n as f64),
     );
-    let mut bp_out = vec![0u32; padded_len];
+    let mut bp_out_backing = vec![0u32; padded_len + 15];
+    let bp_out_off = bp_out_backing.as_ptr().align_offset(64);
+    let bp_out = &mut bp_out_backing[bp_out_off..bp_out_off + padded_len];
+    assert!(bp_out.as_ptr().addr().is_multiple_of(64));
 
     measure_bench(
         records,
