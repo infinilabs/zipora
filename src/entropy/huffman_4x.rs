@@ -1,4 +1,4 @@
-//! 4-stream canonical Huffman block codec (`ZH4X` v1, 11-bit L1D decode LUT, 100% safe Rust).
+//! 4-stream canonical Huffman block codec (`ZH4X` v1, 11-bit L1D decode LUTs: `4 KiB` 1-symbol `dtable` + `8 KiB` 2-symbol X2 `dtable2`, 100% safe Rust).
 //!
 //! Both compression and default decompression cap single-block size at
 //! `HUFFMAN4X_DEFAULT_MAX_OUTPUT` (`64 MiB`, matching `fse.rs`'s symmetric cap model while
@@ -14,7 +14,7 @@ use crate::error::{Result, ZiporaError};
 pub const HUFFMAN4X_MAGIC: [u8; 4] = *b"ZH4X";
 /// `ZH4X` format version (`1`).
 pub const HUFFMAN4X_VERSION: u8 = 1;
-/// Maximum canonical Huffman code length (`11` bits => `2048 × 2 B = 4 KiB` L1D LUT).
+/// Maximum canonical Huffman code length (`11` bits => `4 KiB` `dtable` + `8 KiB` X2 `dtable2`).
 pub const HUFFMAN4X_MAX_BITS: u8 = 11;
 /// Default maximum block size (`64 MiB`) enforced on compress and default decompress.
 pub const HUFFMAN4X_DEFAULT_MAX_OUTPUT: usize = 64 * 1024 * 1024;
