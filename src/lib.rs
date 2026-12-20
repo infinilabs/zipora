@@ -93,6 +93,7 @@ pub mod hash_map;
 pub mod io;
 pub mod memory;
 pub mod scoring;
+pub mod search;
 pub mod simd;
 pub mod statistics;
 pub mod string;
@@ -275,6 +276,10 @@ pub use algorithms::{
     AlgorithmConfig, EnhancedLoserTree, LcpArray, LoserTreeConfig, MergeSource, MultiWayMerge,
     RadixSort, RadixSortConfig, SuffixArray, SuffixArrayBuilder, TournamentNode, simd_block_filter,
     simd_gallop_to,
+};
+
+pub use search::{
+    BMW_BLOCK_SIZE, Bm25Config, BmwIndex, BmwIndexBuilder, IndexStats, ScoredDoc, SearchScratch,
 };
 
 // Re-export Phase 5 implementations (concurrency)

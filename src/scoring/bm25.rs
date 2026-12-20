@@ -49,6 +49,22 @@ pub struct Bm25BatchScorer<'a> {
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
+impl Bm25BatchScorer<'static> {
+    /// Create a `'static` batch scorer from an owned 256-entry norm table, clamping any
+    /// entry `<= 0.0` or `NaN` to `f32::MIN_POSITIVE` identically to [`Bm25BatchScorer::new`].
+    #[inline]
+    pub fn from_owned_norm_table(mut norm_table: [f32; 256], idf: f32, k1: f32) -> Self {
+        for v in &mut norm_table {
+            *v = v.max(f32::MIN_POSITIVE);
+        }
+        Self {
+            norm_table,
+            idf_k1p1: idf * (k1 + 1.0),
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
 impl<'a> Bm25BatchScorer<'a> {
     /// Create a new batch scorer, copying `norm_table` and clamping any entry `<= 0.0` or `NaN` to `f32::MIN_POSITIVE`.
     ///
@@ -1970,5 +1986,45 @@ mod tests {
         let _ = avx2_checked;
         #[cfg(feature = "avx512")]
         let _ = avx512_checked;
+    }
+
+    /// Guards `Bm25BatchScorer::from_owned_norm_table` clamping of `<= 0.0` and `NaN`
+    /// entries to `f32::MIN_POSITIVE` and bit-identical parity with `Bm25BatchScorer::new`.
+    /// Fails if clamping is omitted (`-5.0` produces a wrong score, `NaN` produces `NaN`,
+    /// `NEG_INFINITY` produces `0.0`) or if `idf_k1p1` differs from `new`.
+    #[test]
+    fn test_from_owned_norm_table_clamps_nonpositive_and_nan_matching_new() {
+        let mut table = FieldnormEncoder::build_norm_table(100.0, 1.2, 0.75);
+        table[0] = 0.0;
+        table[1] = -0.0;
+        table[2] = -5.0;
+        table[3] = f32::NEG_INFINITY;
+        table[4] = f32::NAN;
+
+        let idf = 2.345f32;
+        let k1 = 1.2f32;
+        let borrowed = Bm25BatchScorer::new(&table, idf, k1);
+        let owned: Bm25BatchScorer<'static> =
+            Bm25BatchScorer::from_owned_norm_table(table, idf, k1);
+
+        let expected_clamped = (idf * (k1 + 1.0)) * 3.0f32 / (3.0f32 + f32::MIN_POSITIVE);
+        for b in 0..=4u8 {
+            let s = owned.score(b, 3);
+            assert!(s.is_finite(), "entry {b} was not clamped to finite value");
+            assert_eq!(
+                s.to_bits(),
+                expected_clamped.to_bits(),
+                "entry {b} did not clamp to f32::MIN_POSITIVE"
+            );
+        }
+        for b in 0..=255u8 {
+            for &tf in &[1u16, 3, 25, u16::MAX] {
+                assert_eq!(
+                    owned.score(b, tf).to_bits(),
+                    borrowed.score(b, tf).to_bits(),
+                    "mismatch vs new() at fieldnorm={b} tf={tf}"
+                );
+            }
+        }
     }
 }

@@ -7,10 +7,12 @@ use crate::common::{BenchRecord, SameRunComparison, push_comparison};
 pub mod entropy;
 pub mod int_codecs;
 pub mod rank_select;
+pub mod search;
 
 pub use entropy::*;
 pub use int_codecs::*;
 pub use rank_select::bench_v52_rank_select;
+pub use search::bench_v52_search;
 
 pub fn build_v52_comparisons(
     records: &[BenchRecord],
@@ -150,6 +152,24 @@ pub fn build_v52_comparisons(
             );
         }
     }
+
+    // 4. Wave 2.1: BmwIndex vs tantivy 0.26.2 (BM25 top-10)
+    let z_bmw_bpp = sp("search/bmw_postings_plus_bmw_bytes_per_posting", 0.0);
+    let t_post_bpp = sp("search/tantivy_postings_bytes_per_posting", 0.0);
+    push_comparison(
+        &mut out,
+        records,
+        "search",
+        "all_10k_queries (BmwIndex vs Tantivy BM25)",
+        "search/bmw/all_10k_queries",
+        "BmwIndex",
+        "search/tantivy_bm25/all_10k_queries",
+        "tantivy (BM25)",
+        "ns/query",
+        "postings_plus_bmw_bytes_per_posting",
+        z_bmw_bpp,
+        t_post_bpp,
+    );
 
     out
 }

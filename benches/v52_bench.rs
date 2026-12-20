@@ -86,6 +86,11 @@ fn main() {
         bench_v52_entropy(&mut records, &mut space_metrics, sizes);
         maybe_repin_self_within_ccd();
     }
+    if run_cat("search") {
+        trim_allocator_arena();
+        bench_v52_search(&mut records, &mut space_metrics, sizes);
+        maybe_repin_self_within_ccd();
+    }
 
     flush_prealloc_space_metrics(&mut space_metrics);
     let elapsed = suite_start.elapsed();
@@ -118,6 +123,7 @@ fn main() {
             "zstd_fse",
             "huffman-compress",
             "constriction",
+            "tantivy",
         ]),
         dataset_sizes: sizes.to_map(),
         space_metrics,

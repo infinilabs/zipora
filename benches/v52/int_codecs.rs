@@ -83,10 +83,10 @@ pub fn bench_v52_int_codecs(
         let num_w_blocks = (n / SimdBitPack256::BLOCK_LEN).max(1);
         let w_elems = num_w_blocks * SimdBitPack256::BLOCK_LEN;
         let mut w_params =
-            BenchParams::fast(w_elems as u64, (w_elems * 32) as u64).with_threshold(9.0);
-        w_params.warmup_calls = 2;
+            BenchParams::fast(w_elems as u64, (w_elems * 128) as u64).with_threshold(9.0);
+        w_params.warmup_calls = 4;
         w_params.trials = 11;
-        w_params.bursts_per_trial = 4;
+        w_params.bursts_per_trial = 8;
         let mut w_out = vec![0u32; w_elems];
         for w in [1u8, 4, 8, 13, 17, 24, 31] {
             let mask = (1u32 << w) - 1;
@@ -97,7 +97,7 @@ pub fn bench_v52_int_codecs(
             assert!(stream_w.widths.iter().all(|&bw| bw == w));
             let row_name = format!("int_codecs/simd_bitpack256/decode_w{w}");
             measure_bench(records, "int_codecs", &row_name, "ns/int", w_params, || {
-                for _ in 0..32usize {
+                for _ in 0..128usize {
                     let decoded = black_box(&stream_w).decode_into(&mut w_out).unwrap();
                     black_box(decoded);
                 }

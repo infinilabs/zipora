@@ -287,6 +287,15 @@ const COMPETITOR_SPECS: &[CompetitorSpec] = &[
     ),
 ];
 
+const V52_EXTRA_COMPETITOR_SPECS: &[CompetitorSpec] = &[(
+    "tantivy",
+    "tantivy",
+    "0.26.2",
+    &[],
+    "Index::create_in_ram + IndexRecordOption::WithFreqs + BooleanQuery(Occur::Should) + TopDocs::with_limit(10).order_by_score()",
+    "Tantivy in-RAM single-segment BM25 block-max WAND search engine (v52_bench search suite)",
+)];
+
 pub fn build_competitor_configs() -> BTreeMap<String, CompetitorConfigMeta> {
     let mut m = BTreeMap::new();
     for &(key, crate_name, version, features, api_used, notes) in COMPETITOR_SPECS {
@@ -305,7 +314,19 @@ pub fn build_competitor_configs() -> BTreeMap<String, CompetitorConfigMeta> {
 }
 
 pub fn build_competitor_configs_for(keys: &[&str]) -> BTreeMap<String, CompetitorConfigMeta> {
-    let all = build_competitor_configs();
+    let mut all = build_competitor_configs();
+    for &(key, crate_name, version, features, api_used, notes) in V52_EXTRA_COMPETITOR_SPECS {
+        all.insert(
+            key.to_string(),
+            CompetitorConfigMeta {
+                crate_name: crate_name.to_string(),
+                version: version.to_string(),
+                features: features.iter().map(|s| (*s).to_string()).collect(),
+                api_used: api_used.to_string(),
+                notes: notes.to_string(),
+            },
+        );
+    }
     let mut out = BTreeMap::new();
     for &key in keys {
         let meta = all
