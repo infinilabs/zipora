@@ -2308,7 +2308,7 @@ dependencies = [
  "dyn_size_of",
  "fastrand",
  "fst",
- "hashbrown 0.16.1",
+ "hashbrown 0.17.2",
  "huffman-compress",
  "libc",
  "libsais",
