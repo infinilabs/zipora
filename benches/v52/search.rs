@@ -205,8 +205,140 @@ fn generate_zipf_corpus_and_queries(
     }
 }
 
-fn verify_top10_recall(index: &BmwIndex, corpus: &CorpusData, verify_count: usize) {
-    let norm_table = FieldnormEncoder::build_norm_table(corpus.avg_dl, BM25_K1, BM25_B);
+struct RecallSummary {
+    queries_checked: usize,
+    total_hits: usize,
+    exact_id_matches: usize,
+    max_score_err: f64,
+}
+
+#[inline]
+fn compute_bm25_idf_f64(num_docs: usize, df: usize) -> f32 {
+    if df == 0 || num_docs == 0 || df > num_docs {
+        0.0
+    } else {
+        let ratio = ((num_docs - df) as f64 + 0.5) / (df as f64 + 0.5);
+        ratio.ln_1p() as f32
+    }
+}
+
+#[inline]
+fn saturate_f64_to_f32(v: f64) -> f32 {
+    if v.is_nan() || v <= 0.0 {
+        0.0
+    } else if v >= f32::MAX as f64 {
+        f32::MAX
+    } else {
+        v as f32
+    }
+}
+
+fn check_exact_top_k_query(
+    bmw_hits: &[ScoredDoc],
+    ex_hits: &[ScoredDoc],
+) -> Result<(usize, f64), String> {
+    if bmw_hits.len() != ex_hits.len() {
+        return Err(format!(
+            "Top-10 count mismatch: bmw={} vs exhaustive={}",
+            bmw_hits.len(),
+            ex_hits.len()
+        ));
+    }
+    let mut max_err = 0.0f64;
+    for (rank, (b_hit, e_hit)) in bmw_hits.iter().zip(ex_hits.iter()).enumerate() {
+        if b_hit.doc_id != e_hit.doc_id {
+            return Err(format!(
+                "rank {rank} doc_id mismatch: bmw={b_hit:?} vs exhaustive={e_hit:?}"
+            ));
+        }
+        if !b_hit.score.is_finite() || !e_hit.score.is_finite() {
+            return Err(format!(
+                "rank {rank} non-finite score: bmw={b_hit:?} vs exhaustive={e_hit:?}"
+            ));
+        }
+        let err = ((b_hit.score as f64) - (e_hit.score as f64)).abs();
+        if !err.is_finite() || err >= 1e-4 {
+            return Err(format!(
+                "rank {rank} score mismatch ({err:.6e} >= 1e-4): bmw={b_hit:?} vs exhaustive={e_hit:?}"
+            ));
+        }
+        if err > max_err {
+            max_err = err;
+        }
+    }
+    Ok((bmw_hits.len(), max_err))
+}
+
+fn check_recall_totals(
+    queries_checked: usize,
+    expected_queries: usize,
+    total_hits: usize,
+    exact_id_matches: usize,
+    max_score_err: f64,
+) -> Result<(), String> {
+    if expected_queries == 0 {
+        return Err("verify_count must be > 0".to_string());
+    }
+    if queries_checked != expected_queries {
+        return Err(format!(
+            "queries_checked={queries_checked} != expected={expected_queries}"
+        ));
+    }
+    if total_hits == 0 {
+        return Err("total_hits == 0 (empty verification set)".to_string());
+    }
+    if exact_id_matches != total_hits {
+        return Err(format!(
+            "exact_id_matches={exact_id_matches} != total_hits={total_hits}"
+        ));
+    }
+    if !max_score_err.is_finite() || max_score_err >= 1e-4 {
+        return Err(format!(
+            "max_score_err={max_score_err:.6e} is non-finite or >= 1e-4"
+        ));
+    }
+    Ok(())
+}
+
+fn run_verifier_negative_self_checks() {
+    // Negative check 1: wrong doc_id at identical score MUST be rejected.
+    let bmw_wrong_id = [ScoredDoc {
+        doc_id: 2,
+        score: 5.0,
+    }];
+    let ex_expected = [ScoredDoc {
+        doc_id: 1,
+        score: 5.0,
+    }];
+    assert!(
+        check_exact_top_k_query(&bmw_wrong_id, &ex_expected).is_err(),
+        "verifier failed to reject wrong doc_id at equal score"
+    );
+
+    // Negative check 2: total_hits == 0 MUST be rejected.
+    assert!(
+        check_recall_totals(1, 1, 0, 0, 0.0).is_err(),
+        "verifier failed to reject total_hits == 0"
+    );
+}
+
+fn verify_top10_recall(
+    index: &BmwIndex,
+    corpus: &CorpusData,
+    verify_count: usize,
+) -> RecallSummary {
+    run_verifier_negative_self_checks();
+    assert!(verify_count > 0, "verify_count must be > 0");
+    assert!(
+        corpus.queries.len() >= verify_count,
+        "corpus has only {} queries, expected at least {verify_count}",
+        corpus.queries.len()
+    );
+
+    let mut norm_table = FieldnormEncoder::build_norm_table(corpus.avg_dl, BM25_K1, BM25_B);
+    for v in &mut norm_table {
+        *v = v.max(f32::MIN_POSITIVE);
+    }
     let doc_norm_ids: Vec<u8> = corpus
         .doc_lens
         .iter()
@@ -219,44 +351,79 @@ fn verify_top10_recall(index: &BmwIndex, corpus: &CorpusData, verify_count: usiz
     let idfs: Vec<f32> = corpus
         .term_doc_ids
         .iter()
-        .map(|docs| {
-            let df = docs.len() as f32;
-            ((corpus.num_docs as f32 - df + 0.5) / (df + 0.5) + 1.0).ln()
+        .map(|docs| compute_bm25_idf_f64(corpus.num_docs, docs.len()))
+        .collect();
+    let max_term_scores: Vec<f32> = corpus
+        .term_doc_ids
+        .iter()
+        .zip(corpus.term_tfs.iter())
+        .enumerate()
+        .map(|(tid, (docs, tfs))| {
+            let scorer = Bm25BatchScorer::new(&norm_table, idfs[tid], BM25_K1);
+            let mut max_s = 0.0f32;
+            for (&doc_id, &tf) in docs.iter().zip(tfs.iter()) {
+                let s = scorer.score(doc_norm_ids[doc_id as usize], tf);
+                if s > max_s {
+                    max_s = s;
+                }
+            }
+            max_s
         })
         .collect();
 
     let mut scratch = SearchScratch::with_top_k_capacity(TOP_K);
     let mut bmw_hits = Vec::with_capacity(TOP_K);
-    let mut scores = vec![0.0f32; corpus.num_docs];
+    let mut scores = vec![0.0f64; corpus.num_docs];
+    let mut matched_flag = vec![false; corpus.num_docs];
     let mut touched_docs = Vec::new();
-    let mut matched = 0usize;
-    let mut total = 0usize;
+    let mut active_tids = Vec::new();
+    let mut queries_checked = 0usize;
+    let mut total_hits = 0usize;
+    let mut exact_id_matches = 0usize;
+    let mut max_score_err = 0.0f64;
 
     for q in corpus.queries.iter().take(verify_count) {
         let q_refs: Vec<&[u8]> = q.iter().map(|s| s.as_bytes()).collect();
         index.search_with_scratch(&q_refs, TOP_K, &mut scratch, &mut bmw_hits);
 
-        touched_docs.clear();
+        active_tids.clear();
         for qt in q {
-            if let Some(&tid) = dict.get(qt.as_str()) {
-                let scorer = Bm25BatchScorer::new(&norm_table, idfs[tid], BM25_K1);
-                for (&doc_id, &tf) in corpus.term_doc_ids[tid]
-                    .iter()
-                    .zip(corpus.term_tfs[tid].iter())
-                {
-                    let d = doc_id as usize;
-                    if scores[d] == 0.0 {
-                        touched_docs.push(d);
-                    }
-                    scores[d] += scorer.score(doc_norm_ids[d], tf);
+            if let Some(&tid) = dict.get(qt.as_str())
+                && !corpus.term_doc_ids[tid].is_empty()
+            {
+                active_tids.push(tid);
+            }
+        }
+        active_tids.sort_unstable();
+        active_tids.dedup();
+        // Canonical deterministic order: `max_term_score DESC`, then `tid ASC`.
+        active_tids.sort_unstable_by(|&a, &b| {
+            max_term_scores[b]
+                .total_cmp(&max_term_scores[a])
+                .then_with(|| a.cmp(&b))
+        });
+
+        touched_docs.clear();
+        for &tid in &active_tids {
+            let scorer = Bm25BatchScorer::new(&norm_table, idfs[tid], BM25_K1);
+            for (&doc_id, &tf) in corpus.term_doc_ids[tid]
+                .iter()
+                .zip(corpus.term_tfs[tid].iter())
+            {
+                let d = doc_id as usize;
+                if !matched_flag[d] {
+                    matched_flag[d] = true;
+                    touched_docs.push(d);
                 }
+                scores[d] += scorer.score(doc_norm_ids[d], tf) as f64;
             }
         }
         let mut ex_hits: Vec<ScoredDoc> = touched_docs
             .iter()
             .map(|&d| {
-                let s = scores[d];
+                let s = saturate_f64_to_f32(scores[d]);
                 scores[d] = 0.0;
+                matched_flag[d] = false;
                 ScoredDoc {
                     doc_id: d as u32,
                     score: s,
@@ -270,33 +437,32 @@ fn verify_top10_recall(index: &BmwIndex, corpus: &CorpusData, verify_count: usiz
         });
         ex_hits.truncate(TOP_K);
 
-        assert_eq!(
-            bmw_hits.len(),
-            ex_hits.len(),
-            "Top-10 count mismatch on query {q:?}"
-        );
-        for (b_hit, e_hit) in bmw_hits.iter().zip(ex_hits.iter()) {
-            total += 1;
-            let diff = (b_hit.score - e_hit.score).abs();
-            assert!(
-                diff < 1e-4,
-                "BM25 Top-10 score mismatch on query {q:?}: bmw={b_hit:?} vs exhaustive={e_hit:?}"
-            );
-            if b_hit.doc_id == e_hit.doc_id || diff < 1e-5 {
-                matched += 1;
-            }
+        let (hits_in_q, q_max_err) = check_exact_top_k_query(&bmw_hits, &ex_hits)
+            .unwrap_or_else(|e| panic!("BM25 Top-10 verification failed on query {q:?}: {e}"));
+        queries_checked += 1;
+        total_hits += hits_in_q;
+        exact_id_matches += hits_in_q;
+        if q_max_err > max_score_err {
+            max_score_err = q_max_err;
         }
     }
 
-    let recall = if total == 0 {
-        1.0
-    } else {
-        matched as f64 / total as f64
-    };
-    assert!(
-        (recall - 1.0).abs() < 1e-9,
-        "Expected 100% top-10 recall vs exhaustive BM25, got {recall}"
-    );
+    if let Err(e) = check_recall_totals(
+        queries_checked,
+        verify_count,
+        total_hits,
+        exact_id_matches,
+        max_score_err,
+    ) {
+        panic!("BM25 Top-10 recall summary verification failed: {e}");
+    }
+
+    RecallSummary {
+        queries_checked,
+        total_hits,
+        exact_id_matches,
+        max_score_err,
+    }
 }
 
 struct TantivyEngine {
@@ -352,15 +518,18 @@ impl TantivyEngine {
             .try_into()
             .unwrap();
         let searcher = reader.searcher();
-        let postings_bytes = searcher
+        let space_usage = searcher
             .space_usage()
-            .map(|u| {
-                u.segments()
-                    .iter()
-                    .map(|seg| seg.postings().total().get_bytes() as usize)
-                    .sum()
-            })
-            .unwrap_or(0);
+            .expect("tantivy searcher.space_usage() failed");
+        let postings_bytes: usize = space_usage
+            .segments()
+            .iter()
+            .map(|seg| seg.postings().total().get_bytes() as usize)
+            .sum();
+        assert!(
+            total_postings == 0 || postings_bytes > 0,
+            "tantivy reported 0 postings_bytes for {total_postings} postings"
+        );
 
         let queries: Vec<BooleanQuery> = corpus
             .queries
@@ -438,9 +607,14 @@ pub fn bench_v52_search(
         trim_allocator_arena();
         maybe_repin_self_within_ccd();
 
-        let mut builder =
-            BmwIndexBuilder::with_config(&corpus.doc_lens, Bm25Config { k1: BM25_K1, b: BM25_B })
-                .unwrap();
+        let mut builder = BmwIndexBuilder::with_config(
+            &corpus.doc_lens,
+            Bm25Config {
+                k1: BM25_K1,
+                b: BM25_B,
+            },
+        )
+        .unwrap();
         for ((term, docs), tfs) in corpus
             .terms
             .iter()
@@ -450,7 +624,20 @@ pub fn bench_v52_search(
             builder.add_term(term.as_bytes(), docs, tfs).unwrap();
         }
         let index = builder.build().unwrap();
-        verify_top10_recall(&index, &corpus, verify_count);
+        let recall = verify_top10_recall(&index, &corpus, verify_count);
+
+        record_space_metric(
+            space,
+            "search/verify_queries_checked",
+            recall.queries_checked as f64,
+        );
+        record_space_metric(space, "search/verify_total_hits", recall.total_hits as f64);
+        record_space_metric(
+            space,
+            "search/verify_exact_id_matches",
+            recall.exact_id_matches as f64,
+        );
+        record_space_metric(space, "search/verify_max_score_err", recall.max_score_err);
 
         let stats = index.stats();
         record_space_metric(
@@ -510,23 +697,16 @@ pub fn bench_v52_search(
                 len_params.bursts_per_trial = 2;
             }
             let row_name = format!("search/bmw/{q_len}_term_queries");
-            measure_bench(
-                records,
-                "search",
-                &row_name,
-                "ns/query",
-                len_params,
-                || {
-                    let mut hit_sum = 0u32;
-                    for q in &subset {
-                        index.search_with_scratch(black_box(q), TOP_K, &mut scratch, &mut out);
-                        if let Some(top) = out.first() {
-                            hit_sum = hit_sum.wrapping_add(top.doc_id);
-                        }
+            measure_bench(records, "search", &row_name, "ns/query", len_params, || {
+                let mut hit_sum = 0u32;
+                for q in &subset {
+                    index.search_with_scratch(black_box(q), TOP_K, &mut scratch, &mut out);
+                    if let Some(top) = out.first() {
+                        hit_sum = hit_sum.wrapping_add(top.doc_id);
                     }
-                    black_box(hit_sum);
-                },
-            );
+                }
+                black_box(hit_sum);
+            });
         }
     }
 
@@ -550,7 +730,8 @@ pub fn bench_v52_search(
             || {
                 let mut hit_sum = 0u32;
                 for q_idx in 0..corpus.queries.len() {
-                    hit_sum = hit_sum.wrapping_add(tantivy_engine.search_query_idx(black_box(q_idx)));
+                    hit_sum =
+                        hit_sum.wrapping_add(tantivy_engine.search_query_idx(black_box(q_idx)));
                 }
                 black_box(hit_sum);
             },

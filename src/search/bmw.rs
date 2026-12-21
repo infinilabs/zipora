@@ -23,6 +23,11 @@ pub const BMW_BLOCK_SIZE: usize = TF_BLOCK_SIZE;
 /// output vector grow on demand if a query genuinely produces more hits.
 const MAX_INITIAL_TOPK_CAP: usize = 1024;
 
+/// Maximum number of remaining query terms for which the IEEE-754 `f64` conservative
+/// pruning factor `1 + (2r + 4) * EPSILON` is applied; queries exceeding this count fall
+/// back to non-pruning evaluation (`f64::INFINITY` bound).
+const MAX_PRUNING_TERMS: usize = 1_048_576;
+
 /// BM25 scoring hyperparameters (`k1 >= 0.0`, `0.0 <= b <= 1.0`, both finite).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bm25Config {
@@ -39,12 +44,173 @@ impl Default for Bm25Config {
 }
 
 /// A scored search hit returned in deterministic order: `score DESC`, `doc_id ASC`.
+///
+/// Published scores are always finite non-negative `f32` values; positive per-term
+/// contributions or multi-term sums exceeding `f32::MAX` saturate at `f32::MAX` (so
+/// distinctions above `f32::MAX` collapse into `doc_id ASC` ties).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScoredDoc {
     /// Zero-based document identifier.
     pub doc_id: u32,
-    /// BM25 relevance score.
+    /// Finite non-negative BM25 relevance score (saturated at `f32::MAX`).
     pub score: f32,
+}
+
+/// Compute BM25 IDF in `f64` using `ln_1p` to avoid `f32` cancellation when `df == num_docs`
+/// at large corpus sizes (e.g., `N = df = 8_388_608`).
+#[inline]
+fn compute_bm25_idf(num_docs: usize, df: usize) -> f32 {
+    if df == 0 || num_docs == 0 || df > num_docs {
+        0.0
+    } else {
+        let ratio = ((num_docs - df) as f64 + 0.5) / (df as f64 + 0.5);
+        ratio.ln_1p() as f32
+    }
+}
+
+/// Clamp a non-negative `f64` score to a finite `f32` in `[0.0, f32::MAX]`.
+#[inline]
+fn saturate_f64_to_f32(v: f64) -> f32 {
+    if v.is_nan() || v <= 0.0 {
+        0.0
+    } else if v >= f32::MAX as f64 {
+        f32::MAX
+    } else {
+        v as f32
+    }
+}
+
+/// Compute one per-term BM25 contribution using wide `f64` intermediates formed from `idf`
+/// and `k1` separately (never `idf_k1p1: f32`), saturating to finite `f32` in `[0.0, f32::MAX]`.
+#[inline]
+fn score_wide_term(
+    norm_table_f64: &[f64; 256],
+    idf: f32,
+    k1: f32,
+    fieldnorm_byte: u8,
+    tf: u16,
+) -> f32 {
+    let tf_64 = tf as f64;
+    let norm_64 = norm_table_f64[fieldnorm_byte as usize];
+    let numer = (idf as f64) * ((k1 as f64) + 1.0) * tf_64;
+    let denom = tf_64 + norm_64;
+    saturate_f64_to_f32(numer / denom)
+}
+
+/// Build the fast `f32` norm table and, only when extreme `k1` or length ratios could
+/// overflow `f32` intermediates, an owned wide `f64` norm table (`+2,048` B).
+///
+/// Mirrors `FieldnormEncoder::build_norm_table`'s zero-average rule: when `avg_dl_64 == 0.0`
+/// (empty corpus or all-zero document lengths), `ratio` is `0.0` rather than `0.0 / 0.0`.
+fn build_norm_tables(
+    doc_lengths: &[u32],
+    config: Bm25Config,
+) -> ([f32; 256], Option<Box<[f64; 256]>>) {
+    let sum_dl: u64 = doc_lengths.iter().map(|&dl| dl as u64).sum();
+    let avg_dl_64 = if doc_lengths.is_empty() {
+        0.0f64
+    } else {
+        sum_dl as f64 / doc_lengths.len() as f64
+    };
+    let k1_64 = config.k1 as f64;
+    let b_64 = config.b as f64;
+    let wide_norm_limit = 0.25 * (f32::MAX as f64);
+    let mut needs_wide = config.k1 > 1e30;
+    let mut norm_table_f64 = [f32::MIN_POSITIVE as f64; 256];
+
+    for (i, dst) in norm_table_f64.iter_mut().enumerate() {
+        let decoded_len = FieldnormEncoder::decode(i as u8) as f64;
+        let ratio = if avg_dl_64 > 0.0 {
+            decoded_len / avg_dl_64
+        } else {
+            0.0
+        };
+        let raw = k1_64 * (1.0 - b_64 + b_64 * ratio);
+        let clamped = raw.max(f32::MIN_POSITIVE as f64);
+        *dst = clamped;
+        if !clamped.is_finite() || clamped > wide_norm_limit {
+            needs_wide = true;
+        }
+    }
+
+    let avg_dl = avg_dl_64 as f32;
+    let mut norm_table = FieldnormEncoder::build_norm_table(avg_dl, config.k1, config.b);
+    for v in &mut norm_table {
+        *v = v.max(f32::MIN_POSITIVE);
+    }
+
+    let wide = if needs_wide {
+        Some(Box::new(norm_table_f64))
+    } else {
+        None
+    };
+    (norm_table, wide)
+}
+
+/// Conservative IEEE-754 `f64` upper bound on `acc + sum_{j=1..r} c_j` where `rem_sum` is
+/// the reverse-accumulated `f64` sum of `r` finite non-negative `f32` upper bounds `>= c_j`.
+///
+/// Guards `r > MAX_PRUNING_TERMS` and non-finite inputs before computing the multiplicative
+/// factor, falling back to `f64::INFINITY` (non-pruning) whenever an assumption is exceeded.
+#[inline]
+fn conservative_upper_f64(acc: f64, rem_sum: f64, r: usize) -> f64 {
+    if !acc.is_finite() || !rem_sum.is_finite() {
+        return f64::INFINITY;
+    }
+    if r == 0 {
+        return acc;
+    }
+    if r > MAX_PRUNING_TERMS {
+        return f64::INFINITY;
+    }
+    let factor = 1.0 + ((2 * r + 4) as f64) * f64::EPSILON;
+    let bound = ((acc + rem_sum) * factor).next_up();
+    if bound.is_finite() {
+        bound
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// Compute a self-verified `f32` threshold `t` for `simd_block_filter` (`scores[i] > t`)
+/// such that every filtered-out doc (`scores[i] <= t`) is provably below `prune_floor_f64()`.
+/// Falls back to `f32::NEG_INFINITY` (non-pruning) if any guard or self-check fails.
+#[inline]
+fn multi_term_simd_filter_threshold(
+    collector: &TopKCollector,
+    rem_upper: f64,
+    n_tail: usize,
+) -> f32 {
+    if !collector.is_full()
+        || n_tail > MAX_PRUNING_TERMS
+        || !rem_upper.is_finite()
+        || !collector.theta.is_finite()
+    {
+        return f32::NEG_INFINITY;
+    }
+    let floor = collector.prune_floor_f64();
+    if !floor.is_finite() {
+        return f32::NEG_INFINITY;
+    }
+    let factor = if n_tail == 0 {
+        1.0
+    } else {
+        1.0 + ((2 * n_tail + 4) as f64) * f64::EPSILON
+    };
+    let raw_t = (floor / factor).next_down().next_down() - rem_upper;
+    if !raw_t.is_finite() || raw_t <= 0.0 {
+        return -1.0f32;
+    }
+    let cand = if raw_t >= f32::MAX as f64 {
+        f32::MAX.next_down()
+    } else {
+        (raw_t as f32).next_down().next_down()
+    };
+    if cand.is_finite() && conservative_upper_f64(cand as f64, rem_upper, n_tail) <= floor {
+        cand
+    } else {
+        f32::NEG_INFINITY
+    }
 }
 
 /// Memory and posting-count breakdown for a [`BmwIndex`].
@@ -142,17 +308,40 @@ impl TopKCollector {
         self.theta = 0.0;
     }
 
-    /// Strict lower bound strictly below `self.theta` at every finite `f32` magnitude so
-    /// equal-score ties with smaller `doc_id` are never pruned before [`Self::push`]
-    /// (unlike a fixed `theta - 1e-6`, which rounds back to `theta` once `theta > 32.0`).
     #[inline]
-    fn prune_threshold(&self) -> f32 {
-        if self.heap.len() < self.k {
+    fn is_full(&self) -> bool {
+        self.k > 0 && self.heap.len() == self.k
+    }
+
+    /// Strict `f64` pruning floor (`theta.next_down() as f64`) when the heap holds `k` finite
+    /// entries, else `f64::NEG_INFINITY`. Any document whose exact `f64` score is `<= floor`
+    /// saturates to a published `f32` strictly below `theta` (including when `theta == f32::MAX`),
+    /// so equal-score ties with smaller `doc_id` are never pruned.
+    #[inline]
+    fn prune_floor_f64(&self) -> f64 {
+        if !self.is_full() || !self.theta.is_finite() {
+            f64::NEG_INFINITY
+        } else {
+            self.theta.next_down() as f64
+        }
+    }
+
+    /// Strict single-term SIMD filter threshold (`scores[i] > threshold`): keeps every score
+    /// `>= theta` (so equal-score tie-breaks survive), or all non-negative scores when unfilled.
+    #[inline]
+    fn single_term_filter_threshold(&self) -> f32 {
+        if !self.is_full() || !self.theta.is_finite() {
             -1.0
         } else {
-            let eps = (self.theta.abs() * 2e-6).max(1e-6);
-            self.theta - eps
+            self.theta.next_down()
         }
+    }
+
+    /// Single-term block skip predicate: skip iff the heap is full and `block_max < theta`
+    /// (strict `<`, preserving equal-score lower-ID ties).
+    #[inline]
+    fn single_term_can_skip(&self, block_max: f32) -> bool {
+        self.is_full() && self.theta.is_finite() && block_max < self.theta
     }
 
     #[inline]
@@ -210,14 +399,23 @@ impl AlignedBlockScratch {
     }
 }
 
-/// Reusable per-thread query scratch buffers eliminating steady-state heap allocations
-/// for queries of up to 8 terms (and reusing term/bound buffers for arbitrary lengths).
+/// Reusable per-thread query scratch buffers.
+///
+/// When passed alongside a caller-supplied `out` buffer to [`BmwIndex::search_with_scratch`]
+/// or [`BmwIndex::search_term_ids_with_scratch`] after warming both buffers to sufficient
+/// capacity (including the pre-deduplication input query length and `top_k`):
+/// - Queries with `<= 8` distinct active terms perform **zero** steady-state heap allocations.
+/// - Queries with `> 8` distinct active terms perform **one** query-scoped heap allocation
+///   for the `m - 1` cursor slots (reused across all leads and peak/non-peak passes).
+///
+/// [`BmwIndex::search`] allocates a fresh `SearchScratch` and result `Vec` per call.
 pub struct SearchScratch {
     collector: TopKCollector,
     block: AlignedBlockScratch,
     term_ids: Vec<usize>,
-    suffix_max: Vec<f32>,
+    suffix_max: Vec<f64>,
     tail_blk_max: Vec<f32>,
+    tail_suffix_bmax: Vec<f64>,
 }
 
 impl Default for SearchScratch {
@@ -240,6 +438,7 @@ impl SearchScratch {
             term_ids: Vec::with_capacity(8),
             suffix_max: Vec::with_capacity(9),
             tail_blk_max: Vec::with_capacity(8),
+            tail_suffix_bmax: Vec::with_capacity(9),
         }
     }
 }
@@ -455,13 +654,18 @@ struct TermPostingData {
 
 type TermCursorSlot<'a> = Option<(&'a TermPostingData, HybridCursor<'a>, usize, u32, usize)>;
 
-struct LeadPassCtx<'a> {
-    lead_term: &'a TermPostingData,
-    lead_scorer: &'a Bm25BatchScorer<'static>,
-    rem_upper: f32,
+struct LeadPassCtx<'idx, 'sc> {
+    lead_term: &'idx TermPostingData,
+    lead_scorer: &'sc Bm25BatchScorer<'static>,
+    rem_upper: f64,
     only_peaks: bool,
     p0: usize,
     p1: usize,
+}
+
+struct TailBounds<'a> {
+    blk_max: &'a mut [f32],
+    suffix_max: &'a mut [f64],
 }
 
 /// Builder for an immutable in-memory [`BmwIndex`].
@@ -469,6 +673,7 @@ pub struct BmwIndexBuilder {
     config: Bm25Config,
     fieldnorms: Box<[u8]>,
     norm_table: [f32; 256],
+    norm_table_f64: Option<Box<[f64; 256]>>,
     dict: DoubleArrayTrieMap<u32>,
     terms: Vec<TermPostingData>,
     total_postings: usize,
@@ -499,31 +704,21 @@ impl BmwIndexBuilder {
             ));
         }
         if u32::try_from(doc_lengths.len()).is_err() {
-            return Err(ZiporaError::invalid_data(
-                "document count exceeds u32::MAX",
-            ));
+            return Err(ZiporaError::invalid_data("document count exceeds u32::MAX"));
         }
 
-        let sum_dl: u64 = doc_lengths.iter().map(|&dl| dl as u64).sum();
-        let avg_dl = if doc_lengths.is_empty() {
-            0.0f32
-        } else {
-            (sum_dl as f64 / doc_lengths.len() as f64) as f32
-        };
+        let (norm_table, norm_table_f64) = build_norm_tables(doc_lengths, config);
         let fieldnorms: Box<[u8]> = doc_lengths
             .iter()
             .map(|&dl| FieldnormEncoder::encode(dl))
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        let mut norm_table = FieldnormEncoder::build_norm_table(avg_dl, config.k1, config.b);
-        for v in &mut norm_table {
-            *v = v.max(f32::MIN_POSITIVE);
-        }
 
         Ok(Self {
             config,
             fieldnorms,
             norm_table,
+            norm_table_f64,
             dict: DoubleArrayTrieMap::new(),
             terms: Vec::new(),
             total_postings: 0,
@@ -544,9 +739,7 @@ impl BmwIndexBuilder {
             ));
         }
         if self.terms.len() >= u32::MAX as usize {
-            return Err(ZiporaError::invalid_data(
-                "term count exceeds u32::MAX - 1",
-            ));
+            return Err(ZiporaError::invalid_data("term count exceeds u32::MAX - 1"));
         }
         if self.dict.get(term).is_some() {
             return Err(ZiporaError::invalid_data(
@@ -579,11 +772,7 @@ impl BmwIndexBuilder {
 
         let compact_tfs = CompactTfList::from_tfs(tfs)?;
         let df = doc_ids.len();
-        let idf = if df == 0 || num_docs == 0 {
-            0.0f32
-        } else {
-            ((num_docs as f32 - df as f32 + 0.5) / (df as f32 + 0.5) + 1.0).ln()
-        };
+        let idf = compute_bm25_idf(num_docs, df);
         let scorer = Bm25BatchScorer::from_owned_norm_table(self.norm_table, idf, self.config.k1);
 
         let postings = HybridPostingList::from_sorted(doc_ids);
@@ -599,7 +788,12 @@ impl BmwIndexBuilder {
             let end = (start + BMW_BLOCK_SIZE).min(df);
             let mut bmax = 0.0f32;
             for i in start..end {
-                let s = scorer.score(self.fieldnorms[doc_ids[i] as usize], tfs[i]);
+                let fn_byte = self.fieldnorms[doc_ids[i] as usize];
+                let s = if let Some(ref nt64) = self.norm_table_f64 {
+                    score_wide_term(nt64, idf, self.config.k1, fn_byte, tfs[i])
+                } else {
+                    scorer.score(fn_byte, tfs[i])
+                };
                 if s > bmax {
                     bmax = s;
                 }
@@ -668,6 +862,7 @@ impl BmwIndexBuilder {
         Ok(BmwIndex {
             config: self.config,
             norm_table: self.norm_table,
+            norm_table_f64: self.norm_table_f64,
             dict: self.dict,
             fieldnorms: self.fieldnorms,
             terms: self.terms.into_boxed_slice(),
@@ -678,11 +873,14 @@ impl BmwIndexBuilder {
 
 /// Immutable in-memory Block-Max WAND BM25 top-K search index.
 ///
-/// Stores a single clamped 256-entry BM25 norm table (`1,024` B) per index and builds each
-/// lead term's [`Bm25BatchScorer`] on the stack per query, avoiding per-term scorer tables.
+/// Stores a single clamped 256-entry BM25 norm table (`1,024` B) per index (plus an optional
+/// `2,048` B wide `f64` table only for extreme `Bm25Config` parameters that could overflow
+/// `f32` intermediates) and builds each lead term's [`Bm25BatchScorer`] on the stack per
+/// query, avoiding per-term scorer tables.
 pub struct BmwIndex {
     config: Bm25Config,
     norm_table: [f32; 256],
+    norm_table_f64: Option<Box<[f64; 256]>>,
     dict: DoubleArrayTrieMap<u32>,
     fieldnorms: Box<[u8]>,
     terms: Box<[TermPostingData]>,
@@ -690,12 +888,46 @@ pub struct BmwIndex {
 }
 
 impl BmwIndex {
-    /// Score one trailing-term posting using the shared clamped `norm_table`, bit-identical
-    /// to [`Bm25BatchScorer::score`].
+    /// Score one trailing-term posting using the active norm table (fast `f32` path or wide
+    /// `f64` fallback), bit-identical to the block-max and lead-block scoring paths.
     #[inline]
-    fn score_term(&self, idf_k1p1: f32, fieldnorm_byte: u8, tf: u16) -> f32 {
-        let tf_f = tf as f32;
-        idf_k1p1 * tf_f / (tf_f + self.norm_table[fieldnorm_byte as usize])
+    fn score_term(&self, term: &TermPostingData, fieldnorm_byte: u8, tf: u16) -> f32 {
+        if let Some(ref nt64) = self.norm_table_f64 {
+            score_wide_term(nt64, term.idf, self.config.k1, fieldnorm_byte, tf)
+        } else {
+            let tf_f = tf as f32;
+            term.idf_k1p1 * tf_f / (tf_f + self.norm_table[fieldnorm_byte as usize])
+        }
+    }
+
+    /// Score one decoded block (`count <= BMW_BLOCK_SIZE`) into `block.scores[..count]` using
+    /// the fast SIMD `Bm25BatchScorer` path or the wide `f64` fallback.
+    #[inline]
+    fn score_block_into(
+        &self,
+        term: &TermPostingData,
+        scorer: &Bm25BatchScorer<'static>,
+        count: usize,
+        block: &mut AlignedBlockScratch,
+    ) {
+        if let Some(ref nt64) = self.norm_table_f64 {
+            for i in 0..count {
+                block.scores[i] = score_wide_term(
+                    nt64,
+                    term.idf,
+                    self.config.k1,
+                    self.fieldnorms[block.docs[i] as usize],
+                    block.tfs[i],
+                );
+            }
+        } else {
+            scorer.batch_score_with_prefetch(
+                &self.fieldnorms,
+                &block.docs[..count],
+                &block.tfs[..count],
+                &mut block.scores[..count],
+            );
+        }
     }
 
     /// Execute a top-K OR-disjunction BM25 query. Repeated query terms are counted once.
@@ -799,12 +1031,18 @@ impl BmwIndex {
     }
 
     /// Total in-memory footprint in bytes:
-    /// `size_of::<BmwIndex>() + stats().total_bytes + num_terms() * size_of::<TermPostingData>()`
-    /// (covers the fixed index header, all five logical payload components, and the per-term
-    /// `TermPostingData` struct array).
+    /// `size_of::<BmwIndex>() + wide_norm_bytes + stats().total_bytes + num_terms() * size_of::<TermPostingData>()`
+    /// (covers the fixed index header, optional `2,048` B wide `f64` norm table on extreme
+    /// configs, all five logical payload components, and the per-term `TermPostingData` array).
     #[inline]
     pub fn mem_size(&self) -> usize {
+        let wide_norm_bytes = if self.norm_table_f64.is_some() {
+            std::mem::size_of::<[f64; 256]>()
+        } else {
+            0
+        };
         std::mem::size_of::<Self>()
+            + wide_norm_bytes
             + self.stats.total_bytes
             + self.terms.len() * std::mem::size_of::<TermPostingData>()
     }
@@ -899,14 +1137,9 @@ impl BmwIndex {
         }
 
         term.tfs.decode_block(blk_idx, count, &mut block.tfs);
-        scorer.batch_score_with_prefetch(
-            &self.fieldnorms,
-            &block.docs[..count],
-            &block.tfs[..count],
-            &mut block.scores[..count],
-        );
+        self.score_block_into(term, scorer, count, block);
 
-        let filter_theta = collector.prune_threshold();
+        let filter_theta = collector.single_term_filter_threshold();
         let (mut mask, _) =
             simd_block_filter(&block.docs[..count], &block.scores[..count], filter_theta);
         while mask != 0 {
@@ -937,7 +1170,7 @@ impl BmwIndex {
             primed_0 = term.peak_blocks[0] as usize;
             self.score_single_block_direct(term, &scorer, primed_0, block, collector);
             let p1 = term.peak_blocks[1] as usize;
-            if p1 != primed_0 && term.block_max_scores[p1] > collector.prune_threshold() {
+            if p1 != primed_0 && !collector.single_term_can_skip(term.block_max_scores[p1]) {
                 primed_1 = p1;
                 self.score_single_block_direct(term, &scorer, primed_1, block, collector);
             }
@@ -957,7 +1190,7 @@ impl BmwIndex {
             if blk_idx == primed_0 || blk_idx == primed_1 {
                 continue;
             }
-            if term.block_max_scores[blk_idx] <= collector.prune_threshold() {
+            if collector.single_term_can_skip(term.block_max_scores[blk_idx]) {
                 continue;
             }
 
@@ -997,14 +1230,9 @@ impl BmwIndex {
             }
 
             term.tfs.decode_block(blk_idx, count, &mut block.tfs);
-            scorer.batch_score_with_prefetch(
-                &self.fieldnorms,
-                &block.docs[..count],
-                &block.tfs[..count],
-                &mut block.scores[..count],
-            );
+            self.score_block_into(term, &scorer, count, block);
 
-            let filter_theta = collector.prune_threshold();
+            let filter_theta = collector.single_term_filter_threshold();
             let (mut mask, _) =
                 simd_block_filter(&block.docs[..count], &block.scores[..count], filter_theta);
             while mask != 0 {
@@ -1023,18 +1251,19 @@ impl BmwIndex {
         }
     }
 
-    fn eval_lead_block_pass<'a>(
-        &'a self,
-        ctx: &LeadPassCtx<'a>,
-        prev_cursors: &mut [TermCursorSlot<'a>],
-        tail_cursors: &mut [TermCursorSlot<'a>],
-        tail_blk_max: &mut [f32],
+    fn eval_lead_block_pass<'idx, 'sc>(
+        &'idx self,
+        ctx: &LeadPassCtx<'idx, 'sc>,
+        prev_cursors: &mut [TermCursorSlot<'idx>],
+        tail_cursors: &mut [TermCursorSlot<'idx>],
+        tail_bounds: &mut TailBounds<'_>,
         block: &mut AlignedBlockScratch,
         collector: &mut TopKCollector,
     ) {
         let lead_term = ctx.lead_term;
         let df = lead_term.postings.len();
         let num_blocks = lead_term.block_max_scores.len();
+        let n_tail = tail_cursors.len();
 
         let dense_slice = match &lead_term.postings {
             HybridPostingList::Dense(v) => Some(v.as_slice()),
@@ -1062,8 +1291,13 @@ impl BmwIndex {
                 step_idx
             };
 
-            let cur_theta = collector.prune_threshold();
-            if lead_term.block_max_scores[blk_idx] + ctx.rem_upper <= cur_theta {
+            // Site 2 — Lead block skip:
+            if conservative_upper_f64(
+                lead_term.block_max_scores[blk_idx] as f64,
+                ctx.rem_upper,
+                n_tail,
+            ) <= collector.prune_floor_f64()
+            {
                 continue;
             }
 
@@ -1103,14 +1337,10 @@ impl BmwIndex {
             }
 
             lead_term.tfs.decode_block(blk_idx, count, &mut block.tfs);
-            ctx.lead_scorer.batch_score_with_prefetch(
-                &self.fieldnorms,
-                &block.docs[..count],
-                &block.tfs[..count],
-                &mut block.scores[..count],
-            );
+            self.score_block_into(lead_term, ctx.lead_scorer, count, block);
 
-            let block_filter_theta = cur_theta - ctx.rem_upper;
+            let block_filter_theta =
+                multi_term_simd_filter_threshold(collector, ctx.rem_upper, n_tail);
             let (mut mask, _) = simd_block_filter(
                 &block.docs[..count],
                 &block.scores[..count],
@@ -1121,15 +1351,17 @@ impl BmwIndex {
                 let bit = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
                 let doc_id = block.docs[bit];
-                let mut acc_score = block.scores[bit];
+                let mut acc_score = block.scores[bit] as f64;
 
-                let doc_theta = collector.prune_threshold();
-                if acc_score + ctx.rem_upper <= doc_theta {
+                let doc_floor = collector.prune_floor_f64();
+                // Site 3 — Per-doc global suffix check:
+                if conservative_upper_f64(acc_score, ctx.rem_upper, n_tail) <= doc_floor {
                     continue;
                 }
 
-                let mut potential_upper = acc_score;
-                for (t_slot, bmax_slot) in tail_cursors.iter_mut().zip(tail_blk_max.iter_mut()) {
+                for (t_slot, bmax_slot) in
+                    tail_cursors.iter_mut().zip(tail_bounds.blk_max.iter_mut())
+                {
                     *bmax_slot = 0.0;
                     if let Some((t_term, _, _, ref mut t_doc, ref mut t_blk)) = *t_slot {
                         if *t_doc < doc_id
@@ -1138,13 +1370,18 @@ impl BmwIndex {
                             *t_doc = u32::MAX;
                         }
                         if *t_doc != u32::MAX {
-                            let bmax = t_term.block_max_scores[*t_blk];
-                            *bmax_slot = bmax;
-                            potential_upper += bmax;
+                            *bmax_slot = t_term.block_max_scores[*t_blk];
                         }
                     }
                 }
-                if potential_upper <= doc_theta {
+                tail_bounds.suffix_max[n_tail] = 0.0;
+                for j in (0..n_tail).rev() {
+                    tail_bounds.suffix_max[j] =
+                        tail_bounds.suffix_max[j + 1] + (tail_bounds.blk_max[j] as f64);
+                }
+                // Site 4 — Pre-tail block-max check:
+                if conservative_upper_f64(acc_score, tail_bounds.suffix_max[0], n_tail) <= doc_floor
+                {
                     continue 'doc_loop;
                 }
 
@@ -1167,11 +1404,14 @@ impl BmwIndex {
                 }
 
                 let norm_id = self.fieldnorms[doc_id as usize];
-                for (t_slot, &bmax) in tail_cursors.iter_mut().zip(tail_blk_max.iter()) {
+                for (j, (t_slot, &bmax)) in tail_cursors
+                    .iter_mut()
+                    .zip(tail_bounds.blk_max.iter())
+                    .enumerate()
+                {
                     if bmax == 0.0 {
                         continue;
                     }
-                    let mut term_contrib = 0.0f32;
                     if let Some((t_term, ref mut t_cur, ref mut t_post_idx, ref mut t_doc, _)) =
                         *t_slot
                     {
@@ -1185,39 +1425,53 @@ impl BmwIndex {
                         }
                         if *t_doc == doc_id {
                             let tf = t_term.tfs.get(*t_post_idx);
-                            term_contrib = self.score_term(t_term.idf_k1p1, norm_id, tf);
-                            acc_score += term_contrib;
+                            let term_contrib = self.score_term(t_term, norm_id, tf);
+                            acc_score += term_contrib as f64;
                         }
                     }
-                    potential_upper = potential_upper - bmax + term_contrib;
-                    if potential_upper <= doc_theta {
+                    // Site 5 — In-loop tail check:
+                    let rem_terms = n_tail - 1 - j;
+                    if conservative_upper_f64(acc_score, tail_bounds.suffix_max[j + 1], rem_terms)
+                        <= doc_floor
+                    {
                         continue 'doc_loop;
                     }
                 }
 
-                collector.push(doc_id, acc_score);
+                collector.push(doc_id, saturate_f64_to_f32(acc_score));
             }
         }
     }
 
     fn search_multi_term_bmw(&self, scratch: &mut SearchScratch) {
         let m = scratch.term_ids.len();
-        scratch.term_ids.sort_by(|&a, &b| {
+        // Canonical deterministic order: `max_term_score DESC`, then `tid ASC` (allocation-free).
+        scratch.term_ids.sort_unstable_by(|&a, &b| {
             self.terms[b]
                 .max_term_score
                 .total_cmp(&self.terms[a].max_term_score)
+                .then_with(|| a.cmp(&b))
         });
 
-        scratch.suffix_max.clear();
         scratch.suffix_max.resize(m + 1, 0.0);
+        scratch.suffix_max[m] = 0.0;
         for i in (0..m).rev() {
             scratch.suffix_max[i] =
-                scratch.suffix_max[i + 1] + self.terms[scratch.term_ids[i]].max_term_score;
+                scratch.suffix_max[i + 1] + (self.terms[scratch.term_ids[i]].max_term_score as f64);
         }
         scratch.tail_blk_max.resize(m, 0.0);
+        scratch.tail_suffix_bmax.resize(m + 1, 0.0);
+
+        let mut cursor_buf: Vec<TermCursorSlot<'_>> = Vec::new();
+        if m > 8 {
+            cursor_buf.resize_with(m - 1, || None);
+        }
 
         for lead_pos in 0..m {
-            if scratch.suffix_max[lead_pos] <= scratch.collector.prune_threshold() {
+            // Site 1 — Outer lead break:
+            if conservative_upper_f64(0.0, scratch.suffix_max[lead_pos], m - lead_pos)
+                <= scratch.collector.prune_floor_f64()
+            {
                 break;
             }
 
@@ -1233,7 +1487,10 @@ impl BmwIndex {
             let n_tail = m - (lead_pos + 1);
             let prev_tids = &scratch.term_ids[..lead_pos];
             let tail_tids = &scratch.term_ids[(lead_pos + 1)..m];
-            let tail_bmax = &mut scratch.tail_blk_max[..n_tail];
+            let mut tail_bounds = TailBounds {
+                blk_max: &mut scratch.tail_blk_max[..n_tail],
+                suffix_max: &mut scratch.tail_suffix_bmax[..=n_tail],
+            };
 
             let (use_peaks, p0, p1) = if num_blocks > 4 {
                 let b0 = lead_term.peak_blocks[0] as usize;
@@ -1267,22 +1524,19 @@ impl BmwIndex {
                         &ctx,
                         &mut prev_arr[..lead_pos],
                         &mut tail_arr[..n_tail],
-                        tail_bmax,
+                        &mut tail_bounds,
                         &mut scratch.block,
                         &mut scratch.collector,
                     );
                 } else {
-                    let mut prev_vec: Vec<TermCursorSlot<'_>> =
-                        std::iter::repeat_with(|| None).take(lead_pos).collect();
-                    let mut tail_vec: Vec<TermCursorSlot<'_>> =
-                        std::iter::repeat_with(|| None).take(n_tail).collect();
-                    self.init_cursor_slots(prev_tids, &mut prev_vec);
-                    self.init_cursor_slots(tail_tids, &mut tail_vec);
+                    let (prev_slots, tail_slots) = cursor_buf.split_at_mut(lead_pos);
+                    self.init_cursor_slots(prev_tids, prev_slots);
+                    self.init_cursor_slots(tail_tids, tail_slots);
                     self.eval_lead_block_pass(
                         &ctx,
-                        &mut prev_vec,
-                        &mut tail_vec,
-                        tail_bmax,
+                        prev_slots,
+                        tail_slots,
+                        &mut tail_bounds,
                         &mut scratch.block,
                         &mut scratch.collector,
                     );
@@ -1306,9 +1560,12 @@ mod tests {
         if top_k == 0 || doc_lengths.is_empty() {
             return Vec::new();
         }
+        // Mirror the exact zero-average rule (`ratio = 0.0` when `avg_dl_64 == 0.0`),
+        // `f64` `ln_1p` IDF, wide/fast selection, canonical `(max_term_score DESC, tid ASC)`
+        // order, `f64` accumulation, and `f32::MAX` saturation.
         let sum_dl: u64 = doc_lengths.iter().map(|&d| d as u64).sum();
-        let avg_dl = (sum_dl as f64 / doc_lengths.len() as f64) as f32;
-        let norm_table = FieldnormEncoder::build_norm_table(avg_dl, config.k1, config.b);
+        let avg_dl_64 = sum_dl as f64 / doc_lengths.len() as f64;
+        let (norm_table, norm_table_f64) = build_norm_tables(doc_lengths, config);
         let fieldnorms: Vec<u8> = doc_lengths
             .iter()
             .map(|&d| FieldnormEncoder::encode(d))
@@ -1317,25 +1574,50 @@ mod tests {
         let mut unique_tids: Vec<usize> = Vec::new();
         for &qt in query_terms {
             if let Some(pos) = postings.iter().position(|(t, _, _)| *t == qt)
+                && !postings[pos].1.is_empty()
                 && !unique_tids.contains(&pos)
             {
                 unique_tids.push(pos);
             }
         }
+        let _ = avg_dl_64;
 
-        let mut doc_scores = vec![0.0f32; doc_lengths.len()];
-        let mut matched = vec![false; doc_lengths.len()];
-        for tid in unique_tids {
+        // Compute per-term IDF and max_term_score so we can sort in canonical order.
+        let mut term_meta: Vec<(usize, f32, f32)> = Vec::with_capacity(unique_tids.len());
+        for &tid in &unique_tids {
             let (_, ref docs, ref tfs) = postings[tid];
-            if docs.is_empty() {
-                continue;
+            let idf = compute_bm25_idf(doc_lengths.len(), docs.len());
+            let scorer = Bm25BatchScorer::new(&norm_table, idf, config.k1);
+            let mut max_s = 0.0f32;
+            for (&doc_id, &tf) in docs.iter().zip(tfs.iter()) {
+                let fn_b = fieldnorms[doc_id as usize];
+                let s = if let Some(ref nt64) = norm_table_f64 {
+                    score_wide_term(nt64, idf, config.k1, fn_b, tf)
+                } else {
+                    scorer.score(fn_b, tf)
+                };
+                if s > max_s {
+                    max_s = s;
+                }
             }
-            let df = docs.len();
-            let idf = ((doc_lengths.len() as f32 - df as f32 + 0.5) / (df as f32 + 0.5) + 1.0).ln();
+            term_meta.push((tid, idf, max_s));
+        }
+        term_meta.sort_unstable_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+
+        let mut doc_scores = vec![0.0f64; doc_lengths.len()];
+        let mut matched = vec![false; doc_lengths.len()];
+        for (tid, idf, _) in term_meta {
+            let (_, ref docs, ref tfs) = postings[tid];
             let scorer = Bm25BatchScorer::new(&norm_table, idf, config.k1);
             for (&doc_id, &tf) in docs.iter().zip(tfs.iter()) {
                 let d = doc_id as usize;
-                doc_scores[d] += scorer.score(fieldnorms[d], tf);
+                let fn_b = fieldnorms[d];
+                let contrib = if let Some(ref nt64) = norm_table_f64 {
+                    score_wide_term(nt64, idf, config.k1, fn_b, tf)
+                } else {
+                    scorer.score(fn_b, tf)
+                };
+                doc_scores[d] += contrib as f64;
                 matched[d] = true;
             }
         }
@@ -1344,7 +1626,7 @@ mod tests {
             .filter(|&d| matched[d])
             .map(|d| ScoredDoc {
                 doc_id: d as u32,
-                score: doc_scores[d],
+                score: saturate_f64_to_f32(doc_scores[d]),
             })
             .collect();
         hits.sort_unstable_by(|a, b| {
@@ -1367,15 +1649,47 @@ mod tests {
     #[test]
     fn test_bmw_builder_rejects_invalid_inputs_atomically() {
         assert!(BmwIndexBuilder::with_config(&[10], Bm25Config { k1: -0.1, b: 0.75 }).is_err());
-        assert!(BmwIndexBuilder::with_config(&[10], Bm25Config { k1: f32::NAN, b: 0.75 }).is_err());
         assert!(
-            BmwIndexBuilder::with_config(&[10], Bm25Config { k1: f32::INFINITY, b: 0.75 }).is_err()
+            BmwIndexBuilder::with_config(
+                &[10],
+                Bm25Config {
+                    k1: f32::NAN,
+                    b: 0.75
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            BmwIndexBuilder::with_config(
+                &[10],
+                Bm25Config {
+                    k1: f32::INFINITY,
+                    b: 0.75
+                }
+            )
+            .is_err()
         );
         assert!(BmwIndexBuilder::with_config(&[10], Bm25Config { k1: 1.2, b: -0.01 }).is_err());
         assert!(BmwIndexBuilder::with_config(&[10], Bm25Config { k1: 1.2, b: 1.01 }).is_err());
-        assert!(BmwIndexBuilder::with_config(&[10], Bm25Config { k1: 1.2, b: f32::NAN }).is_err());
         assert!(
-            BmwIndexBuilder::with_config(&[10], Bm25Config { k1: 1.2, b: f32::INFINITY }).is_err()
+            BmwIndexBuilder::with_config(
+                &[10],
+                Bm25Config {
+                    k1: 1.2,
+                    b: f32::NAN
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            BmwIndexBuilder::with_config(
+                &[10],
+                Bm25Config {
+                    k1: 1.2,
+                    b: f32::INFINITY
+                }
+            )
+            .is_err()
         );
 
         let mut b = BmwIndexBuilder::new(&[10, 20, 30]).unwrap();
@@ -1624,7 +1938,13 @@ mod tests {
     fn test_bmw_all_five_posting_encodings_and_deterministic_tie_break() {
         let num_docs = 15_000usize;
         let doc_lengths: Vec<u32> = (0..num_docs)
-            .map(|d| if d < 20 { 10 } else { 50 + ((d * 29) % 200) as u32 })
+            .map(|d| {
+                if d < 20 {
+                    10
+                } else {
+                    50 + ((d * 29) % 200) as u32
+                }
+            })
             .collect();
         let dense_docs: Vec<u32> = (0..30).collect();
         let dense_tfs: Vec<u16> = vec![3; dense_docs.len()];
@@ -1683,7 +2003,13 @@ mod tests {
             &[b"t_part".as_slice()][..],
             &[b"t_opt".as_slice()][..],
             &[b"t_clus".as_slice()][..],
-            &[b"t_dense".as_slice(), b"t_ef", b"t_part", b"t_opt", b"t_clus"][..],
+            &[
+                b"t_dense".as_slice(),
+                b"t_ef",
+                b"t_part",
+                b"t_opt",
+                b"t_clus",
+            ][..],
         ] {
             let got = idx.search(q, 10);
             let want = exhaustive_bm25(&doc_lengths, Bm25Config::default(), &ref_postings, q, 10);
@@ -1752,7 +2078,10 @@ mod tests {
             let mut seen = std::collections::HashSet::new();
             for (g, w) in got.iter().zip(want.iter()) {
                 assert!(seen.insert(g.doc_id), "duplicate doc_id {}", g.doc_id);
-                assert!((g.score - w.score).abs() < 1e-4, "k={k} got={g:?} want={w:?}");
+                assert!(
+                    (g.score - w.score).abs() < 1e-4,
+                    "k={k} got={g:?} want={w:?}"
+                );
                 assert_eq!(g.doc_id, w.doc_id);
             }
         }
@@ -1799,6 +2128,498 @@ mod tests {
                 got.iter().map(|h| h.doc_id).collect::<Vec<_>>(),
                 want.iter().map(|h| h.doc_id).collect::<Vec<_>>()
             );
+        }
+    }
+
+    /// Guards against premature BMW pruning on a 101-term query where doc 1 beats doc 0 only
+    /// after adding 100 small tail contributions, across all three public query APIs (`search`,
+    /// `search_with_scratch`, `search_term_ids_with_scratch`) and `top_k` in `{1, 2, 10}`.
+    /// Fails on fixed-epsilon / `f32` accumulation where `doc1_lead + suffix_max[1] <= doc_theta`
+    /// drops doc 1 at `top_k = 1`.
+    #[test]
+    fn test_bmw_101_term_prefix_pruning_all_three_apis() {
+        let num_docs = 200usize;
+        let doc_lens = vec![2048u32; num_docs];
+        let mut b = BmwIndexBuilder::new(&doc_lens).unwrap();
+        let lead_docs = vec![0u32, 1u32];
+        let lead_tfs = vec![1000u16, 1001u16];
+        b.add_term(b"lead", &lead_docs, &lead_tfs).unwrap();
+
+        let tail_docs: Vec<u32> = (0..num_docs as u32).collect();
+        let tail_tfs = vec![1u16; num_docs];
+        let tail_names: Vec<String> = (0..100).map(|i| format!("tail_{i:03}")).collect();
+        for name in &tail_names {
+            b.add_term(name.as_bytes(), &tail_docs, &tail_tfs).unwrap();
+        }
+        let idx = b.build().unwrap();
+
+        let mut ref_postings: Vec<(&[u8], Vec<u32>, Vec<u16>)> = Vec::with_capacity(101);
+        ref_postings.push((b"lead", lead_docs, lead_tfs));
+        for name in &tail_names {
+            ref_postings.push((name.as_bytes(), tail_docs.clone(), tail_tfs.clone()));
+        }
+
+        let mut query: Vec<&[u8]> = Vec::with_capacity(101);
+        query.push(b"lead");
+        for name in &tail_names {
+            query.push(name.as_bytes());
+        }
+        let query_tids: Vec<u32> = query.iter().map(|t| idx.lookup_term(t).unwrap()).collect();
+
+        // Top-1 MUST be doc 1 (strictly higher lead TF on identical doc length and identical
+        // 100 tail contributions) and MUST equal exhaustive and the prefix of top-2/top-10
+        // across all 3 APIs.
+        let want1 = exhaustive_bm25(&doc_lens, Bm25Config::default(), &ref_postings, &query, 1);
+        let want2 = exhaustive_bm25(&doc_lens, Bm25Config::default(), &ref_postings, &query, 2);
+        let want10 = exhaustive_bm25(&doc_lens, Bm25Config::default(), &ref_postings, &query, 10);
+
+        let top1_search = idx.search(&query, 1);
+        let top2_search = idx.search(&query, 2);
+        let top10_search = idx.search(&query, 10);
+        assert_eq!(top1_search, want1);
+        assert_eq!(top2_search, want2);
+        assert_eq!(top10_search, want10);
+        assert_eq!(
+            top1_search[0].doc_id, 1,
+            "search(top_k=1) dropped true winner doc 1: top1={top1_search:?} top2={top2_search:?}"
+        );
+        assert_eq!(top1_search[0], top2_search[0]);
+        assert_eq!(top2_search[..], top10_search[..2]);
+        assert!(top2_search[0].score > top2_search[1].score);
+
+        let mut scratch = SearchScratch::new();
+        let mut out = Vec::new();
+        idx.search_with_scratch(&query, 1, &mut scratch, &mut out);
+        assert_eq!(
+            out, top1_search,
+            "search_with_scratch(top_k=1) diverged: {out:?} vs {top1_search:?}"
+        );
+        idx.search_with_scratch(&query, 2, &mut scratch, &mut out);
+        assert_eq!(out, top2_search);
+
+        idx.search_term_ids_with_scratch(&query_tids, 1, &mut scratch, &mut out);
+        assert_eq!(
+            out, top1_search,
+            "search_term_ids_with_scratch(top_k=1) diverged: {out:?} vs {top1_search:?}"
+        );
+        idx.search_term_ids_with_scratch(&query_tids, 2, &mut scratch, &mut out);
+        assert_eq!(out, top2_search);
+    }
+
+    /// Guards the mandatory `avg_dl_64 == 0.0` ratio guard in the wide norm table: with
+    /// `doc_lengths = [0, 0]`, `k1 = f32::MAX`, `b = 0.0`, and one term on `[0, 1]` with
+    /// TFs `[8, 16]`, dividing `decode(0) / 0.0` would produce `NaN` clamped to `MIN_POSITIVE`
+    /// (`~6.204e37`, doc 0 first). Independent arithmetic with `ratio = 0.0` gives
+    /// `idf = ln(1.2) = 0.1823215567939546`, `doc 1 ~ 2.917145`, `doc 0 ~ 1.458572`, doc 1 first.
+    #[test]
+    fn test_bmw_wide_config_two_zero_docs_independent_expected_scores() {
+        let cfg = Bm25Config {
+            k1: f32::MAX,
+            b: 0.0,
+        };
+        let mut b = BmwIndexBuilder::with_config(&[0, 0], cfg).unwrap();
+        b.add_term(b"t", &[0, 1], &[8, 16]).unwrap();
+        let idx = b.build().unwrap();
+
+        let hits = idx.search(&[b"t"], 2);
+        assert_eq!(hits.len(), 2);
+        // Independently computed expected scores (not derived from any shared helper):
+        // N = 2, df = 2 => idf = ln(1 + (2 - 2 + 0.5) / (2 + 0.5)) = ln(1.2) = 0.1823215567939546.
+        // With ratio = 0.0 and b = 0.0: norm = k1 = f32::MAX, so (k1 + 1) / (tf + k1) == 1.0 in f64.
+        // Expected score(tf) = idf * tf => doc 1 (tf=16): 2.9171449, doc 0 (tf=8): 1.4585725.
+        let expected_idf = (0.5_f64 / 2.5_f64).ln_1p();
+        let expected_doc1 = (expected_idf * 16.0) as f32;
+        let expected_doc0 = (expected_idf * 8.0) as f32;
+
+        assert!(
+            hits[0].score.is_finite() && hits[1].score.is_finite(),
+            "wide-path all-zero corpus produced non-finite scores: {hits:?}"
+        );
+        assert_eq!(hits[0].doc_id, 1, "expected doc 1 first, got {hits:?}");
+        assert_eq!(hits[1].doc_id, 0, "expected doc 0 second, got {hits:?}");
+        assert!(
+            (hits[0].score - expected_doc1).abs() < 1e-4,
+            "doc 1 score {} != independent expected {}",
+            hits[0].score,
+            expected_doc1
+        );
+        assert!(
+            (hits[1].score - expected_doc0).abs() < 1e-4,
+            "doc 0 score {} != independent expected {}",
+            hits[1].score,
+            expected_doc0
+        );
+        // Verify wide norm table (+2,048 B) is accounted for in mem_size():
+        let st = idx.stats();
+        assert_eq!(
+            idx.mem_size(),
+            std::mem::size_of::<BmwIndex>()
+                + std::mem::size_of::<[f64; 256]>()
+                + st.total_bytes
+                + idx.num_terms() * std::mem::size_of::<TermPostingData>()
+        );
+        // Also verify exhaustive_bm25 matches the same zero-avg rule:
+        let want = exhaustive_bm25(&[0, 0], cfg, &[(b"t", vec![0, 1], vec![8, 16])], &[b"t"], 2);
+        assert_eq!(hits, want);
+    }
+
+    /// Guards extreme `k1 = f32::MAX` configurations across four distinct overflow regimes:
+    /// (A) `b = 0.0`, `[100, 100]` single & two-term finite independent scores, winner doc 1;
+    /// (B) `b = 1.0`, `[0, 1, 1, 1]` single-term per-term saturation to finite `f32::MAX`;
+    /// (C) `b = 1.0`, `[0, 1]` two-term summed saturation to finite `f32::MAX` (plus above-cap tie);
+    /// (D) `b = 0.5`, `[100, 1000]` unequal document lengths finite and ordered accurately.
+    #[test]
+    fn test_bmw_wide_config_extreme_k1_and_saturation() {
+        // Case A: k1 = f32::MAX, b = 0.0, [100, 100], TFs [8, 16] (single-term & multi-term)
+        let cfg_b0 = Bm25Config {
+            k1: f32::MAX,
+            b: 0.0,
+        };
+        let mut ba = BmwIndexBuilder::with_config(&[100, 100], cfg_b0).unwrap();
+        ba.add_term(b"a", &[0, 1], &[8, 16]).unwrap();
+        ba.add_term(b"b", &[0, 1], &[2, 4]).unwrap();
+        let idx_a = ba.build().unwrap();
+        let expected_idf_a = (0.5_f64 / 2.5_f64).ln_1p();
+
+        let h1 = idx_a.search(&[b"a"], 2);
+        assert_eq!(h1.len(), 2);
+        assert!(h1[0].score.is_finite() && h1[1].score.is_finite());
+        assert_eq!(h1[0].doc_id, 1, "Case A single-term wrong winner: {h1:?}");
+        assert!((h1[0].score - (expected_idf_a * 16.0) as f32).abs() < 1e-4);
+        assert!((h1[1].score - (expected_idf_a * 8.0) as f32).abs() < 1e-4);
+
+        let h2 = idx_a.search(&[b"a", b"b"], 2);
+        assert_eq!(h2.len(), 2);
+        assert!(h2[0].score.is_finite() && h2[1].score.is_finite());
+        assert_eq!(h2[0].doc_id, 1, "Case A multi-term wrong winner: {h2:?}");
+        assert!((h2[0].score - (expected_idf_a * 20.0) as f32).abs() < 1e-4);
+        assert!((h2[1].score - (expected_idf_a * 10.0) as f32).abs() < 1e-4);
+
+        // Case B: k1 = f32::MAX, b = 1.0, [0, 1, 1, 1], 1 term on doc 0 TF 1 -> per-term saturation
+        let cfg_b1 = Bm25Config {
+            k1: f32::MAX,
+            b: 1.0,
+        };
+        let mut bb = BmwIndexBuilder::with_config(&[0, 1, 1, 1], cfg_b1).unwrap();
+        bb.add_term(b"only0", &[0], &[1]).unwrap();
+        let idx_b = bb.build().unwrap();
+        let hb = idx_b.search(&[b"only0"], 1);
+        assert_eq!(hb.len(), 1);
+        assert_eq!(hb[0].doc_id, 0);
+        assert_eq!(hb[0].score, f32::MAX, "Case B per-term saturation: {hb:?}");
+
+        // Case C: k1 = f32::MAX, b = 1.0, [0, 1], 2 distinct terms each on doc 0 TF 1 -> sum saturation
+        let mut bc = BmwIndexBuilder::with_config(&[0, 1], cfg_b1).unwrap();
+        bc.add_term(b"t0", &[0], &[1]).unwrap();
+        bc.add_term(b"t1", &[0], &[1]).unwrap();
+        let idx_c = bc.build().unwrap();
+        let hc1 = idx_c.search(&[b"t0"], 1);
+        assert_eq!(hc1.len(), 1);
+        assert!(hc1[0].score.is_finite() && hc1[0].score < f32::MAX);
+        let hc2 = idx_c.search(&[b"t0", b"t1"], 1);
+        assert_eq!(hc2.len(), 1);
+        assert_eq!(hc2[0].doc_id, 0);
+        assert_eq!(hc2[0].score, f32::MAX, "Case C summed saturation: {hc2:?}");
+
+        // Case C2: two docs both saturating above f32::MAX collapse to deterministic `doc_id ASC`
+        // tie even when doc 1 has a strictly larger unsaturated `f64` sum (extra 3rd term `t2`).
+        let mut bc2 = BmwIndexBuilder::with_config(&[0, 0, 1, 1], cfg_b1).unwrap();
+        bc2.add_term(b"t0", &[0, 1], &[1, 10]).unwrap();
+        bc2.add_term(b"t1", &[0, 1], &[1, 10]).unwrap();
+        bc2.add_term(b"t2", &[1], &[10]).unwrap();
+        let idx_c2 = bc2.build().unwrap();
+        let hc2_tie = idx_c2.search(&[b"t0", b"t1", b"t2"], 2);
+        assert_eq!(
+            hc2_tie,
+            vec![
+                ScoredDoc {
+                    doc_id: 0,
+                    score: f32::MAX,
+                },
+                ScoredDoc {
+                    doc_id: 1,
+                    score: f32::MAX,
+                },
+            ]
+        );
+
+        // Case D: k1 = f32::MAX, b = 0.5, unequal doc lengths [100, 1000], TFs [8, 16]
+        let cfg_b05 = Bm25Config {
+            k1: f32::MAX,
+            b: 0.5,
+        };
+        let mut bd = BmwIndexBuilder::with_config(&[100, 1000], cfg_b05).unwrap();
+        bd.add_term(b"u", &[0, 1], &[8, 16]).unwrap();
+        let idx_d = bd.build().unwrap();
+        let hd = idx_d.search(&[b"u"], 2);
+        assert_eq!(hd.len(), 2);
+        assert!(hd[0].score.is_finite() && hd[1].score.is_finite());
+        // Independent f64 expected scores for [100, 1000] (avg_dl = 550):
+        // ratio_i = decode(encode(dl_i)) / 550.0; factor_i = 0.5 + 0.5 * ratio_i;
+        // limit as k1 -> f32::MAX: score_i = idf * tf_i / factor_i.
+        let dl0 = FieldnormEncoder::decode(FieldnormEncoder::encode(100)) as f64;
+        let dl1 = FieldnormEncoder::decode(FieldnormEncoder::encode(1000)) as f64;
+        let exp0 = (expected_idf_a * 8.0 / (0.5 + 0.5 * (dl0 / 550.0))) as f32;
+        let exp1 = (expected_idf_a * 16.0 / (0.5 + 0.5 * (dl1 / 550.0))) as f32;
+        assert!(exp0 > exp1, "shorter doc 0 should outscore doc 1");
+        assert_eq!(hd[0].doc_id, 0);
+        assert_eq!(hd[1].doc_id, 1);
+        assert!(
+            (hd[0].score - exp0).abs() < 1e-3,
+            "got {} vs {exp0}",
+            hd[0].score
+        );
+        assert!(
+            (hd[1].score - exp1).abs() < 1e-3,
+            "got {} vs {exp1}",
+            hd[1].score
+        );
+    }
+
+    /// Guards deterministic bit-identical results across arbitrary query term permutations,
+    /// including terms with identical `max_term_score` and small-plus-large non-associative terms.
+    #[test]
+    fn test_bmw_query_permutation_bit_identical() {
+        let num_docs = 300usize;
+        let doc_lens: Vec<u32> = (0..num_docs)
+            .map(|d| 30 + ((d * 19) % 150) as u32)
+            .collect();
+        let mut b = BmwIndexBuilder::new(&doc_lens).unwrap();
+        let names: Vec<String> = (0..12).map(|i| format!("p_{i:02}")).collect();
+        for (i, name) in names.iter().enumerate() {
+            // Make pairs (0,1), (2,3) have identical postings & TFs -> identical max_term_score.
+            let step = if i < 4 { 3 } else { 2 + (i % 5) };
+            let docs: Vec<u32> = ((i % 2) as u32..num_docs as u32).step_by(step).collect();
+            let tfs: Vec<u16> = docs
+                .iter()
+                .enumerate()
+                .map(|(j, _)| 1 + ((j * 7 + (i / 2)) % 15) as u16)
+                .collect();
+            b.add_term(name.as_bytes(), &docs, &tfs).unwrap();
+        }
+        let idx = b.build().unwrap();
+
+        let q_fwd: Vec<&[u8]> = names.iter().map(|s| s.as_bytes()).collect();
+        let q_rev: Vec<&[u8]> = names.iter().rev().map(|s| s.as_bytes()).collect();
+        let mut q_rot = q_fwd.clone();
+        q_rot.rotate_left(5);
+
+        let h_fwd = idx.search(&q_fwd, 15);
+        let h_rev = idx.search(&q_rev, 15);
+        let h_rot = idx.search(&q_rot, 15);
+        assert_eq!(h_fwd.len(), 15);
+        for ((a, b_hit), c) in h_fwd.iter().zip(h_rev.iter()).zip(h_rot.iter()) {
+            assert_eq!(a.doc_id, b_hit.doc_id);
+            assert_eq!(a.doc_id, c.doc_id);
+            assert_eq!(a.score.to_bits(), b_hit.score.to_bits());
+            assert_eq!(a.score.to_bits(), c.score.to_bits());
+        }
+    }
+
+    /// Guards `compute_bm25_idf` against `f32` `1.0 + eps == 1.0` cancellation at large
+    /// corpus sizes (`N = df = 8_388_608` and `16_777_216`) without allocating millions of
+    /// postings, plus empty/out-of-range guards (`df == 0`, `num_docs == 0`, `df > num_docs`).
+    #[test]
+    fn test_compute_bm25_idf_boundary_no_cancellation() {
+        let idf_8m = compute_bm25_idf(8_388_608, 8_388_608);
+        let expected_8m = (0.5_f64 / 8_388_608.5_f64).ln_1p() as f32;
+        assert!(idf_8m.is_finite() && idf_8m > 0.0, "got {idf_8m}");
+        assert!(
+            (idf_8m - expected_8m).abs() < 1e-12,
+            "got {idf_8m} expected {expected_8m}"
+        );
+
+        let idf_16m = compute_bm25_idf(16_777_216, 16_777_216);
+        let expected_16m = (0.5_f64 / 16_777_216.5_f64).ln_1p() as f32;
+        assert!(idf_16m.is_finite() && idf_16m > 0.0, "got {idf_16m}");
+        assert!((idf_16m - expected_16m).abs() < 1e-12);
+
+        assert_eq!(compute_bm25_idf(0, 0), 0.0);
+        assert_eq!(compute_bm25_idf(100, 0), 0.0);
+        assert_eq!(compute_bm25_idf(100, 101), 0.0);
+    }
+
+    /// Guards near-tie pruning across `simd_block_filter` and all 5 scalar early-exit sites
+    /// for both `m <= 8` (`m = 4`) and `m > 8` (`m = 12`) with multi-block posting lists
+    /// (`num_blocks > 4` so peak-block priming fills the heap early), comparing bit-exact
+    /// `(doc_id, score.to_bits())` against canonical `exhaustive_bm25`.
+    #[test]
+    fn test_bmw_near_tie_pruning_all_sites_m_le_8_and_m_gt_8() {
+        let num_docs = 640usize; // 10 blocks of 64
+        let doc_lens = vec![1024u32; num_docs];
+        let mut b = BmwIndexBuilder::new(&doc_lens).unwrap();
+        let names: Vec<String> = (0..12).map(|i| format!("nt_{i:02}")).collect();
+        let mut raw: Vec<(Vec<u8>, Vec<u32>, Vec<u16>)> = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            // Every term has > 4 blocks (>= 320 postings) with peak blocks placed late so
+            // earlier blocks hit tight near-tie thresholds against the primed heap.
+            let docs: Vec<u32> = if i == 0 {
+                (0..num_docs as u32).collect()
+            } else {
+                (0..num_docs as u32)
+                    .filter(|&d| (d as usize + i).is_multiple_of(2) || !(16..560).contains(&d))
+                    .collect()
+            };
+            let tfs: Vec<u16> = docs
+                .iter()
+                .map(|&d| {
+                    if d == 580 || d == 581 {
+                        // Peak block 9 (primes heap early)
+                        100 + (i as u16)
+                    } else if d == 520 {
+                        // Peak block 8
+                        100 + (i as u16)
+                    } else if d < 16 {
+                        // Block 0: exact ties and +1 ULP near-ties with lower doc_ids!
+                        100 + (i as u16) + if d == 3 && i == 0 { 1 } else { 0 }
+                    } else {
+                        1 + ((d as usize + i) % 5) as u16
+                    }
+                })
+                .collect();
+            b.add_term(name.as_bytes(), &docs, &tfs).unwrap();
+            raw.push((name.as_bytes().to_vec(), docs, tfs));
+        }
+        let idx = b.build().unwrap();
+        let ref_p: Vec<(&[u8], Vec<u32>, Vec<u16>)> = raw
+            .iter()
+            .map(|(t, d, f)| (t.as_slice(), d.clone(), f.clone()))
+            .collect();
+
+        for &m in &[4usize, 12usize] {
+            let q: Vec<&[u8]> = names[..m].iter().map(|s| s.as_bytes()).collect();
+            for &k in &[1usize, 3, 5, 10] {
+                let got = idx.search(&q, k);
+                let want = exhaustive_bm25(&doc_lens, Bm25Config::default(), &ref_p, &q, k);
+                assert_eq!(got.len(), want.len(), "m={m} k={k}");
+                for (g, w) in got.iter().zip(want.iter()) {
+                    assert_eq!(g.doc_id, w.doc_id, "m={m} k={k} got={g:?} want={w:?}");
+                    assert_eq!(
+                        g.score.to_bits(),
+                        w.score.to_bits(),
+                        "m={m} k={k} bit-exact score mismatch: got={g:?} want={w:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Guards non-pruning fallbacks in `conservative_upper_f64` and
+    /// `multi_term_simd_filter_threshold` when `r > MAX_PRUNING_TERMS`, when operands are
+    /// non-finite, when the collector is unfilled, and at `theta == 0.0` / `theta == f32::MAX`.
+    #[test]
+    fn test_bmw_conservative_upper_and_simd_filter_non_pruning_fallbacks() {
+        // r > MAX_PRUNING_TERMS must fall back to +infinity (never prune):
+        assert!(conservative_upper_f64(1.0, 2.0, MAX_PRUNING_TERMS + 1).is_infinite());
+        assert!(conservative_upper_f64(1.0, 2.0, usize::MAX).is_infinite());
+        // Non-finite inputs must fall back to +infinity:
+        assert!(conservative_upper_f64(f64::NAN, 1.0, 2).is_infinite());
+        assert!(conservative_upper_f64(f64::INFINITY, 1.0, 2).is_infinite());
+        assert!(conservative_upper_f64(1.0, f64::NAN, 2).is_infinite());
+        assert!(conservative_upper_f64(1.0, f64::INFINITY, 2).is_infinite());
+        // r == 0 returns exact finite acc (and +inf on non-finite):
+        assert_eq!(conservative_upper_f64(3.25, 0.0, 0), 3.25);
+        assert!(conservative_upper_f64(f64::NAN, 0.0, 0).is_infinite());
+
+        // Unfilled collector -> NEG_INFINITY (non-pruning):
+        let mut c = TopKCollector::new(2);
+        c.push(0, 10.0);
+        assert_eq!(
+            multi_term_simd_filter_threshold(&c, 1.0, 4),
+            f32::NEG_INFINITY
+        );
+
+        // Filled collector with normal finite theta:
+        c.push(1, 10.0);
+        assert_eq!(
+            multi_term_simd_filter_threshold(&c, 1.0, MAX_PRUNING_TERMS + 1),
+            f32::NEG_INFINITY
+        );
+        assert_eq!(
+            multi_term_simd_filter_threshold(&c, f64::INFINITY, 4),
+            f32::NEG_INFINITY
+        );
+        assert_eq!(
+            multi_term_simd_filter_threshold(&c, f64::NAN, 4),
+            f32::NEG_INFINITY
+        );
+        let t_ok = multi_term_simd_filter_threshold(&c, 2.0, 4);
+        assert!(t_ok.is_finite() && t_ok > 0.0);
+        assert!(conservative_upper_f64(t_ok as f64, 2.0, 4) <= c.prune_floor_f64());
+
+        // rem_upper >= floor -> -1.0f32 (all non-negative scores pass `scores[i] > -1.0`):
+        assert_eq!(multi_term_simd_filter_threshold(&c, 20.0, 4), -1.0f32);
+
+        // theta == 0.0 -> non-pruning (-1.0f32):
+        let mut c_zero = TopKCollector::new(1);
+        c_zero.push(0, 0.0);
+        assert_eq!(multi_term_simd_filter_threshold(&c_zero, 0.0, 2), -1.0f32);
+        assert!(c_zero.single_term_filter_threshold() < 0.0);
+        assert!(!c_zero.single_term_can_skip(0.0));
+
+        // theta == f32::MAX -> self-verified finite threshold below f32::MAX:
+        let mut c_max = TopKCollector::new(1);
+        c_max.push(0, f32::MAX);
+        let t_max = multi_term_simd_filter_threshold(&c_max, 0.0, 2);
+        assert!(t_max.is_finite() && t_max < f32::MAX);
+        assert!(conservative_upper_f64(t_max as f64, 0.0, 2) <= c_max.prune_floor_f64());
+        assert!(!c_max.single_term_can_skip(f32::MAX));
+        assert!(c_max.single_term_can_skip(f32::MAX.next_down()));
+    }
+
+    /// Guards cursor buffer reuse across `m = 8`, `m = 9`, `m = 101`, `m = 150`, and
+    /// repeated/shrinking query length sequences (`101 -> 9 -> 8 -> 150 -> 8`) reusing one
+    /// `SearchScratch` + `out` (including sentinel resets on `suffix_max` / `tail_suffix_bmax`
+    /// and multi-block `num_blocks > 4` peak-block passes) across both scratch APIs.
+    #[test]
+    fn test_bmw_long_query_reuse_and_shrinking_sequences() {
+        let num_docs = 360usize;
+        let doc_lens: Vec<u32> = (0..num_docs)
+            .map(|d| 32 + ((d * 23) % 128) as u32)
+            .collect();
+        let mut b = BmwIndexBuilder::new(&doc_lens).unwrap();
+        let names: Vec<String> = (0..150).map(|i| format!("lq_{i:03}")).collect();
+        let mut raw: Vec<(Vec<u8>, Vec<u32>, Vec<u16>)> = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            // First 12 terms have > 256 postings (`num_blocks > 4`) so two-pass peak-block
+            // cursor re-initialization runs on both `m <= 8` and `m > 8`.
+            let docs: Vec<u32> = if i < 12 {
+                (0..300u32)
+                    .map(|j| (j + (i as u32 % 5)) % num_docs as u32)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            } else {
+                ((i % 7) as u32..num_docs as u32)
+                    .step_by(3 + (i % 5))
+                    .collect()
+            };
+            let tfs: Vec<u16> = docs
+                .iter()
+                .enumerate()
+                .map(|(j, _)| 1 + ((j * 5 + i) % 12) as u16)
+                .collect();
+            b.add_term(name.as_bytes(), &docs, &tfs).unwrap();
+            raw.push((name.as_bytes().to_vec(), docs, tfs));
+        }
+        let idx = b.build().unwrap();
+        let ref_p: Vec<(&[u8], Vec<u32>, Vec<u16>)> = raw
+            .iter()
+            .map(|(t, d, f)| (t.as_slice(), d.clone(), f.clone()))
+            .collect();
+
+        let mut scratch = SearchScratch::with_top_k_capacity(10);
+        let mut out = Vec::with_capacity(10);
+        for &m in &[8usize, 9, 101, 150, 101, 9, 8, 150, 8] {
+            let q: Vec<&[u8]> = names[..m].iter().map(|s| s.as_bytes()).collect();
+            let q_tids: Vec<u32> = q.iter().map(|t| idx.lookup_term(t).unwrap()).collect();
+            let want = exhaustive_bm25(&doc_lens, Bm25Config::default(), &ref_p, &q, 10);
+
+            idx.search_with_scratch(&q, 10, &mut scratch, &mut out);
+            assert_eq!(out, want, "search_with_scratch mismatch at m={m}");
+
+            idx.search_term_ids_with_scratch(&q_tids, 10, &mut scratch, &mut out);
+            assert_eq!(out, want, "search_term_ids_with_scratch mismatch at m={m}");
         }
     }
 }
