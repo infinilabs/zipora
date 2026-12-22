@@ -147,23 +147,45 @@ fn build_norm_tables(
     (norm_table, wide)
 }
 
-/// Conservative IEEE-754 `f64` upper bound on `acc + sum_{j=1..r} c_j` where `rem_sum` is
-/// the reverse-accumulated `f64` sum of `r` finite non-negative `f32` upper bounds `>= c_j`.
-///
-/// Guards `r > MAX_PRUNING_TERMS` and non-finite inputs before computing the multiplicative
-/// factor, falling back to `f64::INFINITY` (non-pruning) whenever an assumption is exceeded.
+/// Precomputed exact IEEE-754 `f64` pruning factors `1.0 + ((2 * r + 4) as f64) * f64::EPSILON`
+/// for `r = 1..=8` (and `1.0` for `r = 0`), bit-identical to the general formula.
+const EXACT_PRUNE_FACTORS: [f64; 9] = [
+    1.0,
+    1.0 + 6.0 * f64::EPSILON,
+    1.0 + 8.0 * f64::EPSILON,
+    1.0 + 10.0 * f64::EPSILON,
+    1.0 + 12.0 * f64::EPSILON,
+    1.0 + 14.0 * f64::EPSILON,
+    1.0 + 16.0 * f64::EPSILON,
+    1.0 + 18.0 * f64::EPSILON,
+    1.0 + 20.0 * f64::EPSILON,
+];
+
+/// Return the exact IEEE-754 `f64` multiplicative factor for `r` remaining terms, or
+/// `f64::INFINITY` (non-pruning sentinel) when `r > MAX_PRUNING_TERMS`.
 #[inline]
-fn conservative_upper_f64(acc: f64, rem_sum: f64, r: usize) -> f64 {
+fn exact_prune_factor(r: usize) -> f64 {
+    if r < EXACT_PRUNE_FACTORS.len() {
+        EXACT_PRUNE_FACTORS[r]
+    } else if r > MAX_PRUNING_TERMS {
+        f64::INFINITY
+    } else {
+        1.0 + ((2 * r + 4) as f64) * f64::EPSILON
+    }
+}
+
+/// Core conservative IEEE-754 `f64` upper bound using a precomputed `exact_prune_factor(r)`.
+#[inline]
+fn conservative_upper_with_factor(acc: f64, rem_sum: f64, r: usize, factor: f64) -> f64 {
     if !acc.is_finite() || !rem_sum.is_finite() {
         return f64::INFINITY;
     }
     if r == 0 {
         return acc;
     }
-    if r > MAX_PRUNING_TERMS {
+    if !factor.is_finite() {
         return f64::INFINITY;
     }
-    let factor = 1.0 + ((2 * r + 4) as f64) * f64::EPSILON;
     let bound = ((acc + rem_sum) * factor).next_up();
     if bound.is_finite() {
         bound
@@ -172,10 +194,38 @@ fn conservative_upper_f64(acc: f64, rem_sum: f64, r: usize) -> f64 {
     }
 }
 
+/// Conservative IEEE-754 `f64` upper bound on `acc + sum_{j=1..r} c_j` where `rem_sum` is
+/// the accumulated `f64` sum of `r` finite non-negative `f32` upper bounds `>= c_j`.
+///
+/// Guards `r > MAX_PRUNING_TERMS` and non-finite inputs before computing the multiplicative
+/// factor, falling back to `f64::INFINITY` (non-pruning) whenever an assumption is exceeded.
+#[cfg(test)]
+#[inline]
+fn conservative_upper_f64(acc: f64, rem_sum: f64, r: usize) -> f64 {
+    conservative_upper_with_factor(acc, rem_sum, r, exact_prune_factor(r))
+}
+
+/// Exact pruning predicate equivalent to `conservative_upper_f64(acc, rem_sum, r) <= floor`,
+/// short-circuiting the `.next_up()` bit manipulation whenever `r > 0` and
+/// `acc + rem_sum >= 0.0 && acc + rem_sum > floor` (monotone for `factor > 1.0`).
+#[inline]
+fn can_prune_with_factor(acc: f64, rem_sum: f64, r: usize, factor: f64, floor: f64) -> bool {
+    if r == 0 {
+        conservative_upper_with_factor(acc, rem_sum, 0, factor) <= floor
+    } else {
+        let sum = acc + rem_sum;
+        if sum >= 0.0 && sum > floor {
+            false
+        } else {
+            conservative_upper_with_factor(acc, rem_sum, r, factor) <= floor
+        }
+    }
+}
+
 /// Compute a self-verified `f32` threshold `t` for `simd_block_filter` (`scores[i] > t`)
 /// such that every filtered-out doc (`scores[i] <= t`) is provably below `prune_floor_f64()`.
 /// Falls back to `f32::NEG_INFINITY` (non-pruning) if any guard or self-check fails.
-#[inline]
+#[inline(never)]
 fn multi_term_simd_filter_threshold(
     collector: &TopKCollector,
     rem_upper: f64,
@@ -192,11 +242,7 @@ fn multi_term_simd_filter_threshold(
     if !floor.is_finite() {
         return f32::NEG_INFINITY;
     }
-    let factor = if n_tail == 0 {
-        1.0
-    } else {
-        1.0 + ((2 * n_tail + 4) as f64) * f64::EPSILON
-    };
+    let factor = exact_prune_factor(n_tail);
     let raw_t = (floor / factor).next_down().next_down() - rem_upper;
     if !raw_t.is_finite() || raw_t <= 0.0 {
         return -1.0f32;
@@ -206,7 +252,9 @@ fn multi_term_simd_filter_threshold(
     } else {
         (raw_t as f32).next_down().next_down()
     };
-    if cand.is_finite() && conservative_upper_f64(cand as f64, rem_upper, n_tail) <= floor {
+    if cand.is_finite()
+        && conservative_upper_with_factor(cand as f64, rem_upper, n_tail, factor) <= floor
+    {
         cand
     } else {
         f32::NEG_INFINITY
@@ -290,6 +338,8 @@ struct TopKCollector {
     heap: BinaryHeap<HeapEntry>,
     k: usize,
     theta: f32,
+    floor_f64: f64,
+    single_filter_theta: f32,
 }
 
 impl TopKCollector {
@@ -298,6 +348,8 @@ impl TopKCollector {
             heap: BinaryHeap::with_capacity(k.min(MAX_INITIAL_TOPK_CAP).saturating_add(1)),
             k,
             theta: 0.0,
+            floor_f64: f64::NEG_INFINITY,
+            single_filter_theta: -1.0,
         }
     }
 
@@ -306,6 +358,8 @@ impl TopKCollector {
         self.heap.clear();
         self.k = k;
         self.theta = 0.0;
+        self.floor_f64 = f64::NEG_INFINITY;
+        self.single_filter_theta = -1.0;
     }
 
     #[inline]
@@ -313,28 +367,33 @@ impl TopKCollector {
         self.k > 0 && self.heap.len() == self.k
     }
 
+    /// Refresh cached `floor_f64` and `single_filter_theta` whenever `self.theta` becomes
+    /// active (transition to full, including `0.0` score) or changes on a root update.
+    #[inline]
+    fn update_cached_thresholds(&mut self) {
+        if self.is_full() && self.theta.is_finite() {
+            let nd = self.theta.next_down();
+            self.single_filter_theta = nd;
+            self.floor_f64 = nd as f64;
+        } else {
+            self.single_filter_theta = -1.0;
+            self.floor_f64 = f64::NEG_INFINITY;
+        }
+    }
+
     /// Strict `f64` pruning floor (`theta.next_down() as f64`) when the heap holds `k` finite
-    /// entries, else `f64::NEG_INFINITY`. Any document whose exact `f64` score is `<= floor`
-    /// saturates to a published `f32` strictly below `theta` (including when `theta == f32::MAX`),
-    /// so equal-score ties with smaller `doc_id` are never pruned.
+    /// entries, else `f64::NEG_INFINITY`. Cached on `reset()` and heap-root updates.
     #[inline]
     fn prune_floor_f64(&self) -> f64 {
-        if !self.is_full() || !self.theta.is_finite() {
-            f64::NEG_INFINITY
-        } else {
-            self.theta.next_down() as f64
-        }
+        self.floor_f64
     }
 
     /// Strict single-term SIMD filter threshold (`scores[i] > threshold`): keeps every score
     /// `>= theta` (so equal-score tie-breaks survive), or all non-negative scores when unfilled.
+    /// Cached on `reset()` and heap-root updates.
     #[inline]
     fn single_term_filter_threshold(&self) -> f32 {
-        if !self.is_full() || !self.theta.is_finite() {
-            -1.0
-        } else {
-            self.theta.next_down()
-        }
+        self.single_filter_theta
     }
 
     /// Single-term block skip predicate: skip iff the heap is full and `block_max < theta`
@@ -355,8 +414,12 @@ impl TopKCollector {
                 && let Some(top) = self.heap.peek()
             {
                 self.theta = top.0.score;
+                self.update_cached_thresholds();
             }
         } else {
+            if score < self.theta {
+                return;
+            }
             let mut updated = false;
             if let Some(mut top) = self.heap.peek_mut()
                 && (score > top.0.score || (score == top.0.score && doc_id < top.0.doc_id))
@@ -365,7 +428,11 @@ impl TopKCollector {
                 updated = true;
             }
             if updated && let Some(top) = self.heap.peek() {
-                self.theta = top.0.score;
+                let new_theta = top.0.score;
+                if new_theta.to_bits() != self.theta.to_bits() {
+                    self.theta = new_theta;
+                    self.update_cached_thresholds();
+                }
             }
         }
     }
@@ -888,10 +955,10 @@ pub struct BmwIndex {
 }
 
 impl BmwIndex {
-    /// Score one trailing-term posting using the active norm table (fast `f32` path or wide
-    /// `f64` fallback), bit-identical to the block-max and lead-block scoring paths.
-    #[inline]
-    fn score_term(&self, term: &TermPostingData, fieldnorm_byte: u8, tf: u16) -> f32 {
+    /// Score one trailing-term posting on the wide `f64` fallback path.
+    #[cold]
+    #[inline(never)]
+    fn score_term_wide(&self, term: &TermPostingData, fieldnorm_byte: u8, tf: u16) -> f32 {
         if let Some(ref nt64) = self.norm_table_f64 {
             score_wide_term(nt64, term.idf, self.config.k1, fieldnorm_byte, tf)
         } else {
@@ -900,13 +967,29 @@ impl BmwIndex {
         }
     }
 
-    /// Score one decoded block (`count <= BMW_BLOCK_SIZE`) into `block.scores[..count]` using
-    /// the fast SIMD `Bm25BatchScorer` path or the wide `f64` fallback.
+    /// Score one trailing-term posting using the hoisted fast/wide mode, bit-identical to
+    /// the block-max and lead-block scoring paths.
     #[inline]
-    fn score_block_into(
+    fn score_term_mode<const WIDE: bool>(
         &self,
         term: &TermPostingData,
-        scorer: &Bm25BatchScorer<'static>,
+        fieldnorm_byte: u8,
+        tf: u16,
+    ) -> f32 {
+        if WIDE {
+            self.score_term_wide(term, fieldnorm_byte, tf)
+        } else {
+            let tf_f = tf as f32;
+            term.idf_k1p1 * tf_f / (tf_f + self.norm_table[fieldnorm_byte as usize])
+        }
+    }
+
+    /// Score one decoded block on the wide `f64` fallback path.
+    #[cold]
+    #[inline(never)]
+    fn score_block_wide(
+        &self,
+        term: &TermPostingData,
         count: usize,
         block: &mut AlignedBlockScratch,
     ) {
@@ -920,6 +1003,42 @@ impl BmwIndex {
                     block.tfs[i],
                 );
             }
+        }
+    }
+
+    /// Score one decoded block (`count <= BMW_BLOCK_SIZE`) into `block.scores[..count]` using
+    /// the hoisted fast SIMD `Bm25BatchScorer` path or the cold wide `f64` fallback.
+    #[inline]
+    fn score_block_mode<const WIDE: bool>(
+        &self,
+        term: &TermPostingData,
+        scorer: &Bm25BatchScorer<'static>,
+        count: usize,
+        block: &mut AlignedBlockScratch,
+    ) {
+        if WIDE {
+            self.score_block_wide(term, count, block);
+        } else {
+            scorer.batch_score_with_prefetch(
+                &self.fieldnorms,
+                &block.docs[..count],
+                &block.tfs[..count],
+                &mut block.scores[..count],
+            );
+        }
+    }
+
+    /// Score one decoded block using dynamic dispatch (used by single-term helpers).
+    #[inline]
+    fn score_block_into(
+        &self,
+        term: &TermPostingData,
+        scorer: &Bm25BatchScorer<'static>,
+        count: usize,
+        block: &mut AlignedBlockScratch,
+    ) {
+        if self.norm_table_f64.is_some() {
+            self.score_block_wide(term, count, block);
         } else {
             scorer.batch_score_with_prefetch(
                 &self.fieldnorms,
@@ -1251,7 +1370,95 @@ impl BmwIndex {
         }
     }
 
+    #[inline]
+    fn gallop_tail_bmax(slot: &mut TermCursorSlot<'_>, doc_id: u32) -> f32 {
+        if let Some((t_term, _, _, ref mut t_doc, ref mut t_blk)) = *slot {
+            if *t_doc < doc_id && !simd_gallop_to(&t_term.block_max_doc_ids, t_blk, doc_id) {
+                *t_doc = u32::MAX;
+            }
+            if *t_doc != u32::MAX {
+                return t_term.block_max_scores[*t_blk];
+            }
+        }
+        0.0
+    }
+
+    #[inline]
+    fn doc_seen_in_prev(prev_cursors: &mut [TermCursorSlot<'_>], doc_id: u32) -> bool {
+        for p_slot in prev_cursors.iter_mut().flatten() {
+            let (p_term, ref mut p_cur, ref mut p_post_idx, ref mut p_doc, ref mut p_blk) = *p_slot;
+            if *p_doc < doc_id {
+                if !simd_gallop_to(&p_term.block_max_doc_ids, p_blk, doc_id) {
+                    *p_doc = u32::MAX;
+                } else if let Some((i, d)) = p_cur.advance_to_geq(doc_id) {
+                    *p_post_idx = i;
+                    *p_doc = d;
+                } else {
+                    *p_doc = u32::MAX;
+                }
+            }
+            if *p_doc == doc_id {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn score_tail_slot<const WIDE: bool>(
+        &self,
+        slot: &mut TermCursorSlot<'_>,
+        doc_id: u32,
+        norm_id: u8,
+    ) -> f64 {
+        if let Some((t_term, ref mut t_cur, ref mut t_post_idx, ref mut t_doc, _)) = *slot {
+            if *t_doc < doc_id {
+                if let Some((i, d)) = t_cur.advance_to_geq(doc_id) {
+                    *t_post_idx = i;
+                    *t_doc = d;
+                } else {
+                    *t_doc = u32::MAX;
+                }
+            }
+            if *t_doc == doc_id {
+                let tf = t_term.tfs.get(*t_post_idx);
+                return self.score_term_mode::<WIDE>(t_term, norm_id, tf) as f64;
+            }
+        }
+        0.0
+    }
+
     fn eval_lead_block_pass<'idx, 'sc>(
+        &'idx self,
+        ctx: &LeadPassCtx<'idx, 'sc>,
+        prev_cursors: &mut [TermCursorSlot<'idx>],
+        tail_cursors: &mut [TermCursorSlot<'idx>],
+        tail_bounds: &mut TailBounds<'_>,
+        block: &mut AlignedBlockScratch,
+        collector: &mut TopKCollector,
+    ) {
+        if self.norm_table_f64.is_some() {
+            self.eval_lead_block_pass_impl::<true>(
+                ctx,
+                prev_cursors,
+                tail_cursors,
+                tail_bounds,
+                block,
+                collector,
+            );
+        } else {
+            self.eval_lead_block_pass_impl::<false>(
+                ctx,
+                prev_cursors,
+                tail_cursors,
+                tail_bounds,
+                block,
+                collector,
+            );
+        }
+    }
+
+    fn eval_lead_block_pass_impl<'idx, 'sc, const WIDE: bool>(
         &'idx self,
         ctx: &LeadPassCtx<'idx, 'sc>,
         prev_cursors: &mut [TermCursorSlot<'idx>],
@@ -1264,6 +1471,7 @@ impl BmwIndex {
         let df = lead_term.postings.len();
         let num_blocks = lead_term.block_max_scores.len();
         let n_tail = tail_cursors.len();
+        let rem_factor = exact_prune_factor(n_tail);
 
         let dense_slice = match &lead_term.postings {
             HybridPostingList::Dense(v) => Some(v.as_slice()),
@@ -1281,6 +1489,9 @@ impl BmwIndex {
             num_blocks
         };
 
+        let mut cached_floor_bits = f64::NAN.to_bits();
+        let mut cached_filter_theta = f32::NEG_INFINITY;
+
         for step_idx in 0..pass_len {
             let blk_idx = if ctx.only_peaks {
                 if step_idx == 0 { ctx.p0 } else { ctx.p1 }
@@ -1291,13 +1502,15 @@ impl BmwIndex {
                 step_idx
             };
 
+            let blk_floor = collector.prune_floor_f64();
             // Site 2 — Lead block skip:
-            if conservative_upper_f64(
+            if can_prune_with_factor(
                 lead_term.block_max_scores[blk_idx] as f64,
                 ctx.rem_upper,
                 n_tail,
-            ) <= collector.prune_floor_f64()
-            {
+                rem_factor,
+                blk_floor,
+            ) {
                 continue;
             }
 
@@ -1337,14 +1550,18 @@ impl BmwIndex {
             }
 
             lead_term.tfs.decode_block(blk_idx, count, &mut block.tfs);
-            self.score_block_into(lead_term, ctx.lead_scorer, count, block);
+            self.score_block_mode::<WIDE>(lead_term, ctx.lead_scorer, count, block);
 
-            let block_filter_theta =
-                multi_term_simd_filter_threshold(collector, ctx.rem_upper, n_tail);
+            let cur_floor_bits = blk_floor.to_bits();
+            if cur_floor_bits != cached_floor_bits {
+                cached_filter_theta =
+                    multi_term_simd_filter_threshold(collector, ctx.rem_upper, n_tail);
+                cached_floor_bits = cur_floor_bits;
+            }
             let (mut mask, _) = simd_block_filter(
                 &block.docs[..count],
                 &block.scores[..count],
-                block_filter_theta,
+                cached_filter_theta,
             );
 
             'doc_loop: while mask != 0 {
@@ -1355,86 +1572,133 @@ impl BmwIndex {
 
                 let doc_floor = collector.prune_floor_f64();
                 // Site 3 — Per-doc global suffix check:
-                if conservative_upper_f64(acc_score, ctx.rem_upper, n_tail) <= doc_floor {
+                if can_prune_with_factor(acc_score, ctx.rem_upper, n_tail, rem_factor, doc_floor) {
                     continue;
                 }
 
-                for (t_slot, bmax_slot) in
-                    tail_cursors.iter_mut().zip(tail_bounds.blk_max.iter_mut())
-                {
-                    *bmax_slot = 0.0;
-                    if let Some((t_term, _, _, ref mut t_doc, ref mut t_blk)) = *t_slot {
-                        if *t_doc < doc_id
-                            && !simd_gallop_to(&t_term.block_max_doc_ids, t_blk, doc_id)
+                match n_tail {
+                    0 => {
+                        if Self::doc_seen_in_prev(prev_cursors, doc_id) {
+                            continue 'doc_loop;
+                        }
+                    }
+                    1 => {
+                        let bmax0 = Self::gallop_tail_bmax(&mut tail_cursors[0], doc_id);
+                        // Site 4 — Pre-tail block-max check (exact single tail, no suffix write):
+                        if can_prune_with_factor(acc_score, bmax0 as f64, 1, rem_factor, doc_floor)
                         {
-                            *t_doc = u32::MAX;
+                            continue 'doc_loop;
                         }
-                        if *t_doc != u32::MAX {
-                            *bmax_slot = t_term.block_max_scores[*t_blk];
+                        if Self::doc_seen_in_prev(prev_cursors, doc_id) {
+                            continue 'doc_loop;
                         }
-                    }
-                }
-                tail_bounds.suffix_max[n_tail] = 0.0;
-                for j in (0..n_tail).rev() {
-                    tail_bounds.suffix_max[j] =
-                        tail_bounds.suffix_max[j + 1] + (tail_bounds.blk_max[j] as f64);
-                }
-                // Site 4 — Pre-tail block-max check:
-                if conservative_upper_f64(acc_score, tail_bounds.suffix_max[0], n_tail) <= doc_floor
-                {
-                    continue 'doc_loop;
-                }
-
-                for p_slot in prev_cursors.iter_mut().flatten() {
-                    let (p_term, ref mut p_cur, ref mut p_post_idx, ref mut p_doc, ref mut p_blk) =
-                        *p_slot;
-                    if *p_doc < doc_id {
-                        if !simd_gallop_to(&p_term.block_max_doc_ids, p_blk, doc_id) {
-                            *p_doc = u32::MAX;
-                        } else if let Some((i, d)) = p_cur.advance_to_geq(doc_id) {
-                            *p_post_idx = i;
-                            *p_doc = d;
-                        } else {
-                            *p_doc = u32::MAX;
+                        if bmax0 != 0.0 {
+                            let norm_id = self.fieldnorms[doc_id as usize];
+                            acc_score +=
+                                self.score_tail_slot::<WIDE>(&mut tail_cursors[0], doc_id, norm_id);
                         }
                     }
-                    if *p_doc == doc_id {
-                        continue 'doc_loop;
-                    }
-                }
-
-                let norm_id = self.fieldnorms[doc_id as usize];
-                for (j, (t_slot, &bmax)) in tail_cursors
-                    .iter_mut()
-                    .zip(tail_bounds.blk_max.iter())
-                    .enumerate()
-                {
-                    if bmax == 0.0 {
-                        continue;
-                    }
-                    if let Some((t_term, ref mut t_cur, ref mut t_post_idx, ref mut t_doc, _)) =
-                        *t_slot
-                    {
-                        if *t_doc < doc_id {
-                            if let Some((i, d)) = t_cur.advance_to_geq(doc_id) {
-                                *t_post_idx = i;
-                                *t_doc = d;
-                            } else {
-                                *t_doc = u32::MAX;
+                    2 => {
+                        let bmax0 = Self::gallop_tail_bmax(&mut tail_cursors[0], doc_id);
+                        let bmax1 = Self::gallop_tail_bmax(&mut tail_cursors[1], doc_id);
+                        // Site 4 — Pre-tail block-max check (exact pair sum, no suffix write):
+                        if can_prune_with_factor(
+                            acc_score,
+                            (bmax0 as f64) + (bmax1 as f64),
+                            2,
+                            rem_factor,
+                            doc_floor,
+                        ) {
+                            continue 'doc_loop;
+                        }
+                        if Self::doc_seen_in_prev(prev_cursors, doc_id) {
+                            continue 'doc_loop;
+                        }
+                        if bmax0 != 0.0 || bmax1 != 0.0 {
+                            let norm_id = self.fieldnorms[doc_id as usize];
+                            if bmax0 != 0.0 {
+                                acc_score += self.score_tail_slot::<WIDE>(
+                                    &mut tail_cursors[0],
+                                    doc_id,
+                                    norm_id,
+                                );
+                                // Site 5 — In-loop tail check after first of two tail terms:
+                                if can_prune_with_factor(
+                                    acc_score,
+                                    bmax1 as f64,
+                                    1,
+                                    EXACT_PRUNE_FACTORS[1],
+                                    doc_floor,
+                                ) {
+                                    continue 'doc_loop;
+                                }
+                            }
+                            if bmax1 != 0.0 {
+                                acc_score += self.score_tail_slot::<WIDE>(
+                                    &mut tail_cursors[1],
+                                    doc_id,
+                                    norm_id,
+                                );
                             }
                         }
-                        if *t_doc == doc_id {
-                            let tf = t_term.tfs.get(*t_post_idx);
-                            let term_contrib = self.score_term(t_term, norm_id, tf);
-                            acc_score += term_contrib as f64;
-                        }
                     }
-                    // Site 5 — In-loop tail check:
-                    let rem_terms = n_tail - 1 - j;
-                    if conservative_upper_f64(acc_score, tail_bounds.suffix_max[j + 1], rem_terms)
-                        <= doc_floor
-                    {
-                        continue 'doc_loop;
+                    _ => {
+                        let mut tail_bmax_sum = 0.0f64;
+                        for (t_slot, bmax_slot) in
+                            tail_cursors.iter_mut().zip(tail_bounds.blk_max.iter_mut())
+                        {
+                            let bmax = Self::gallop_tail_bmax(t_slot, doc_id);
+                            *bmax_slot = bmax;
+                            tail_bmax_sum += bmax as f64;
+                        }
+                        // Site 4 — Pre-tail block-max check (before writing suffix array):
+                        if can_prune_with_factor(
+                            acc_score,
+                            tail_bmax_sum,
+                            n_tail,
+                            rem_factor,
+                            doc_floor,
+                        ) {
+                            continue 'doc_loop;
+                        }
+                        if Self::doc_seen_in_prev(prev_cursors, doc_id) {
+                            continue 'doc_loop;
+                        }
+
+                        if tail_bmax_sum > 0.0 {
+                            // Deferred suffix fill only for docs surviving Site 4 and duplicate rejection:
+                            tail_bounds.suffix_max[n_tail] = 0.0;
+                            for j in (1..n_tail).rev() {
+                                tail_bounds.suffix_max[j] =
+                                    tail_bounds.suffix_max[j + 1] + (tail_bounds.blk_max[j] as f64);
+                            }
+
+                            let norm_id = self.fieldnorms[doc_id as usize];
+                            let last_j = n_tail - 1;
+                            for (j, (t_slot, &bmax)) in tail_cursors
+                                .iter_mut()
+                                .zip(tail_bounds.blk_max.iter())
+                                .enumerate()
+                            {
+                                if bmax == 0.0 {
+                                    continue;
+                                }
+                                acc_score += self.score_tail_slot::<WIDE>(t_slot, doc_id, norm_id);
+                                // Site 5 — In-loop tail check (skip redundant check on fully scored last term):
+                                if j < last_j {
+                                    let rem_terms = last_j - j;
+                                    if can_prune_with_factor(
+                                        acc_score,
+                                        tail_bounds.suffix_max[j + 1],
+                                        rem_terms,
+                                        exact_prune_factor(rem_terms),
+                                        doc_floor,
+                                    ) {
+                                        continue 'doc_loop;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -1468,10 +1732,15 @@ impl BmwIndex {
         }
 
         for lead_pos in 0..m {
+            let lead_rem = m - lead_pos;
             // Site 1 — Outer lead break:
-            if conservative_upper_f64(0.0, scratch.suffix_max[lead_pos], m - lead_pos)
-                <= scratch.collector.prune_floor_f64()
-            {
+            if can_prune_with_factor(
+                0.0,
+                scratch.suffix_max[lead_pos],
+                lead_rem,
+                exact_prune_factor(lead_rem),
+                scratch.collector.prune_floor_f64(),
+            ) {
                 break;
             }
 
@@ -2620,6 +2889,200 @@ mod tests {
 
             idx.search_term_ids_with_scratch(&q_tids, 10, &mut scratch, &mut out);
             assert_eq!(out, want, "search_term_ids_with_scratch mismatch at m={m}");
+        }
+    }
+
+    /// Guards `TopKCollector` cached threshold transitions: empty (`NEG_INFINITY` / `-1.0`),
+    /// filling (`< k`), transition to full at a `0.0` score, equal-score tie replacement at
+    /// `0.0`, root-score increase, saturation at `f32::MAX`, and `reset()`.
+    #[test]
+    fn test_topk_collector_cached_floor_transitions() {
+        let mut c = TopKCollector::new(2);
+        assert_eq!(c.prune_floor_f64(), f64::NEG_INFINITY);
+        assert_eq!(c.single_term_filter_threshold(), -1.0);
+        assert!(!c.single_term_can_skip(0.0));
+
+        // 1 of 2: still unfilled -> non-pruning.
+        c.push(10, 0.0);
+        assert_eq!(c.prune_floor_f64(), f64::NEG_INFINITY);
+        assert_eq!(c.single_term_filter_threshold(), -1.0);
+
+        // 2 of 2 (transition to full at score 0.0): must update cached floor to 0.0.next_down().
+        c.push(5, 0.0);
+        assert_eq!(c.prune_floor_f64(), 0.0f32.next_down() as f64);
+        assert_eq!(c.single_term_filter_threshold(), 0.0f32.next_down());
+        assert!(!c.single_term_can_skip(0.0));
+
+        // Equal-score tie replacement (doc 2 beats doc 10 at score 0.0): floor remains exact.
+        c.push(2, 0.0);
+        assert_eq!(c.prune_floor_f64(), 0.0f32.next_down() as f64);
+        assert_eq!(c.single_term_filter_threshold(), 0.0f32.next_down());
+
+        // Root rises: push 5.0 (replaces doc 5@0.0 -> root still doc 2@0.0), then push 10.0
+        // (replaces doc 2@0.0 -> root becomes 5.0).
+        c.push(7, 5.0);
+        assert_eq!(c.prune_floor_f64(), 0.0f32.next_down() as f64);
+        c.push(1, 10.0);
+        assert_eq!(c.prune_floor_f64(), 5.0f32.next_down() as f64);
+        assert_eq!(c.single_term_filter_threshold(), 5.0f32.next_down());
+        assert!(c.single_term_can_skip(5.0f32.next_down()));
+        assert!(!c.single_term_can_skip(5.0));
+
+        // Saturation at f32::MAX:
+        c.push(3, f32::MAX);
+        c.push(4, f32::MAX);
+        assert_eq!(c.prune_floor_f64(), f32::MAX.next_down() as f64);
+        assert_eq!(c.single_term_filter_threshold(), f32::MAX.next_down());
+        assert!(c.single_term_can_skip(f32::MAX.next_down()));
+        assert!(!c.single_term_can_skip(f32::MAX));
+
+        // Reset restores unfilled non-pruning sentinels:
+        c.reset(3);
+        assert_eq!(c.prune_floor_f64(), f64::NEG_INFINITY);
+        assert_eq!(c.single_term_filter_threshold(), -1.0);
+        assert!(!c.single_term_can_skip(0.0));
+    }
+
+    /// Guards bit-exact equivalence between `can_prune_with_factor` + `exact_prune_factor`
+    /// and the reference `conservative_upper_f64(acc, rem, r) <= floor` across normal,
+    /// zero, subnormal, extreme, NaN, infinite, and `r > MAX_PRUNING_TERMS` operands.
+    #[test]
+    fn test_can_prune_with_factor_matches_conservative_upper_exhaustively() {
+        let vals = [
+            -1.0f64,
+            -1e-6,
+            -0.0,
+            0.0,
+            f32::from_bits(1) as f64,
+            f32::MIN_POSITIVE as f64,
+            1e-6,
+            1.0,
+            100.0,
+            f32::MAX as f64,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let rs = [
+            0usize,
+            1,
+            2,
+            3,
+            8,
+            9,
+            64,
+            MAX_PRUNING_TERMS,
+            MAX_PRUNING_TERMS + 1,
+        ];
+        let floors = [
+            f64::NEG_INFINITY,
+            -1.0f64.next_down(),
+            -1.0,
+            0.0f32.next_down() as f64,
+            -0.0,
+            0.0,
+            1.0,
+            100.0,
+            f32::MAX.next_down() as f64,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+
+        for &r in &rs {
+            let factor = exact_prune_factor(r);
+            for &acc in &vals {
+                for &rem in &vals {
+                    for &floor in &floors {
+                        let fast = can_prune_with_factor(acc, rem, r, factor, floor);
+                        let reference = conservative_upper_f64(acc, rem, r) <= floor;
+                        assert_eq!(
+                            fast, reference,
+                            "mismatch for acc={acc:?} rem={rem:?} r={r} floor={floor:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Guards bit-exact parity across specialized tail counts `n_tail` in `{0, 1, 2}` and
+    /// general deferred-suffix tails (`3, 7, 8, 9, 11`), including equal-score ties,
+    /// multi-block (`num_blocks > 4`) priming, scratch reuse across growing/shrinking queries,
+    /// and both normal and wide (`k1 = f32::MAX`) configs.
+    #[test]
+    fn test_bmw_tail_lengths_0_1_2_3_8_9_12_ties_and_scratch_reuse_bit_exact() {
+        let num_docs = 420usize;
+        let doc_lens: Vec<u32> = (0..num_docs)
+            .map(|d| {
+                if d < 24 {
+                    80
+                } else {
+                    40 + ((d * 17) % 120) as u32
+                }
+            })
+            .collect();
+        let names: Vec<String> = (0..12).map(|i| format!("tl_{i:02}")).collect();
+        let mut raw: Vec<(Vec<u8>, Vec<u32>, Vec<u16>)> = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            // > 256 postings per term (`num_blocks > 4`) so peak-block passes execute, plus
+            // identical lengths/TFs on docs 0..24 so exact equal-score ties occur at every length.
+            let docs: Vec<u32> = (0..num_docs as u32)
+                .filter(|&d| d < 24 || !(d as usize + i).is_multiple_of(3))
+                .collect();
+            let tfs: Vec<u16> = docs
+                .iter()
+                .map(|&d| {
+                    if d < 24 {
+                        5 + (i as u16 % 3)
+                    } else if d == 380 || d == 381 {
+                        // Late peak block triggers early heap fill before block 0 ties.
+                        5 + (i as u16 % 3)
+                    } else {
+                        1 + ((d as usize + i * 3) % 4) as u16
+                    }
+                })
+                .collect();
+            raw.push((name.as_bytes().to_vec(), docs, tfs));
+        }
+        let ref_p: Vec<(&[u8], Vec<u32>, Vec<u16>)> = raw
+            .iter()
+            .map(|(t, d, f)| (t.as_slice(), d.clone(), f.clone()))
+            .collect();
+
+        for cfg in [
+            Bm25Config::default(),
+            Bm25Config {
+                k1: f32::MAX,
+                b: 0.0,
+            },
+        ] {
+            let mut b = BmwIndexBuilder::with_config(&doc_lens, cfg).unwrap();
+            for (t, docs, tfs) in &ref_p {
+                b.add_term(t, docs, tfs).unwrap();
+            }
+            let idx = b.build().unwrap();
+            let mut scratch = SearchScratch::with_top_k_capacity(10);
+            let mut out = Vec::with_capacity(10);
+
+            for &m in &[12usize, 1, 2, 3, 4, 8, 9, 10, 12, 2, 1, 3, 9, 4] {
+                let q: Vec<&[u8]> = names[..m].iter().map(|s| s.as_bytes()).collect();
+                let q_tids: Vec<u32> = q.iter().map(|t| idx.lookup_term(t).unwrap()).collect();
+                let want = exhaustive_bm25(&doc_lens, cfg, &ref_p, &q, 10);
+
+                idx.search_with_scratch(&q, 10, &mut scratch, &mut out);
+                assert_eq!(out.len(), want.len(), "cfg={cfg:?} m={m}");
+                for (g, w) in out.iter().zip(want.iter()) {
+                    assert_eq!(g.doc_id, w.doc_id, "cfg={cfg:?} m={m} got={g:?} want={w:?}");
+                    assert_eq!(
+                        g.score.to_bits(),
+                        w.score.to_bits(),
+                        "cfg={cfg:?} m={m} score bits mismatch: got={g:?} want={w:?}"
+                    );
+                }
+
+                idx.search_term_ids_with_scratch(&q_tids, 10, &mut scratch, &mut out);
+                assert_eq!(out, want, "cfg={cfg:?} m={m} tid API mismatch");
+            }
         }
     }
 }
