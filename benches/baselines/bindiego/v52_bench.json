@@ -358,7 +358,7 @@
       "secondary_metric": "bits_per_byte",
       "zipora_secondary": 4.0188,
       "competitor_secondary": 4.0126,
-      "secondary_delta_pct": 0.15,
+      "secondary_delta_pct": 0.16,
       "e3_verdict": "GAP"
     },
     {
@@ -430,7 +430,7 @@
       "secondary_metric": "bits_per_byte",
       "zipora_secondary": 4.0188,
       "competitor_secondary": 4.0126,
-      "secondary_delta_pct": 0.15,
+      "secondary_delta_pct": 0.16,
       "e3_verdict": "GAP"
     },
     {
@@ -502,7 +502,7 @@
       "secondary_metric": "postings_plus_bmw_bytes_per_posting",
       "zipora_secondary": 1.6903,
       "competitor_secondary": 1.2269,
-      "secondary_delta_pct": 37.77,
+      "secondary_delta_pct": 37.76,
       "e3_verdict": "GAP"
     }
   ],
