@@ -186,6 +186,7 @@ pub use fsa::{
     DoubleArrayTrieMap,
     FiniteStateAutomaton,
     MapValue,
+    MinimalDawg,
     // Other trie strategies (available via explicit config)
     RankSelectType,
     Trie,

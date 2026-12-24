@@ -8,11 +8,13 @@ pub mod entropy;
 pub mod int_codecs;
 pub mod rank_select;
 pub mod search;
+pub mod tries;
 
 pub use entropy::*;
 pub use int_codecs::*;
 pub use rank_select::bench_v52_rank_select;
 pub use search::bench_v52_search;
+pub use tries::bench_v52_tries;
 
 pub fn build_v52_comparisons(
     records: &[BenchRecord],
@@ -170,6 +172,71 @@ pub fn build_v52_comparisons(
         z_bmw_bpp,
         t_post_bpp,
     );
+
+    // 5. Wave 2.2: MinimalDawg vs fst::Set & CsppTrie::build_from_sorted vs qp_trie::Trie
+    for dist in ["url_paths", "random_16b", "shared_prefix"] {
+        let dawg_bpk = sp(&format!("tries/minimal_dawg_{dist}_bytes_per_key"), 0.0);
+        let fst_bpk = sp(&format!("tries/fst_{dist}_bytes_per_key"), 0.0);
+        let cspp_sorted_bpk = sp(&format!("tries/cspp_sorted_{dist}_bytes_per_key"), 0.0);
+        let qp_bpk = sp(&format!("tries/qp_trie_{dist}_bytes_per_key"), 0.0);
+
+        push_comparison(
+            &mut out,
+            records,
+            "tries",
+            &format!("build_sorted ({dist}, MinimalDawg)"),
+            &format!("tries/minimal_dawg/{dist}/build_sorted"),
+            "MinimalDawg",
+            &format!("tries/fst/{dist}/build_sorted"),
+            "fst::Set",
+            "ns/key",
+            "bytes_per_key",
+            dawg_bpk,
+            fst_bpk,
+        );
+        push_comparison(
+            &mut out,
+            records,
+            "tries",
+            &format!("lookup ({dist}, MinimalDawg)"),
+            &format!("tries/minimal_dawg/{dist}/lookup"),
+            "MinimalDawg",
+            &format!("tries/fst/{dist}/lookup"),
+            "fst::Set",
+            "ns/op",
+            "bytes_per_key",
+            dawg_bpk,
+            fst_bpk,
+        );
+        push_comparison(
+            &mut out,
+            records,
+            "tries",
+            &format!("build_sorted ({dist}, CsppTrie sorted)"),
+            &format!("tries/cspp_sorted/{dist}/build_sorted"),
+            "CsppTrie (sorted)",
+            &format!("tries/qp_trie/{dist}/build"),
+            "qp_trie::Trie",
+            "ns/key",
+            "bytes_per_key",
+            cspp_sorted_bpk,
+            qp_bpk,
+        );
+        push_comparison(
+            &mut out,
+            records,
+            "tries",
+            &format!("lookup ({dist}, CsppTrie sorted)"),
+            &format!("tries/cspp_sorted/{dist}/lookup"),
+            "CsppTrie (sorted)",
+            &format!("tries/qp_trie/{dist}/lookup"),
+            "qp_trie::Trie",
+            "ns/op",
+            "bytes_per_key",
+            cspp_sorted_bpk,
+            qp_bpk,
+        );
+    }
 
     out
 }

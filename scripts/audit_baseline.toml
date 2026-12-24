@@ -15,6 +15,7 @@ compression = 0
 blob_store = 0
 var_int = 0
 succinct_load = 0
+fsa_load = 0
 max_total = 0
 max_in_bounds = 130
 

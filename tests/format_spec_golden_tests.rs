@@ -584,7 +584,7 @@ fn test_b2_1_fuzz_seed_corpora_and_structure_aware_targets() {
         FseConfig, FseDecoder, FseEncoder, HuffmanDecoder, HuffmanEncoder, HuffmanTree, ParallelX1,
         Rans64Encoder, RansDecoder,
     };
-    use zipora::fsa::{DoubleArrayTrie, DoubleArrayTrieMap};
+    use zipora::fsa::{DoubleArrayTrie, DoubleArrayTrieMap, MinimalDawg};
     use zipora::succinct::elias_fano::HybridPostingList;
 
     #[derive(Arbitrary, Debug)]
@@ -612,6 +612,7 @@ fn test_b2_1_fuzz_seed_corpora_and_structure_aware_targets() {
         "fuzz_blob_store_roundtrip",
         "fuzz_huffman4x_decode",
         "fuzz_tans_decode",
+        "fuzz_minimal_dawg",
     ];
 
     let makefile = std::fs::read_to_string(root.join("Makefile")).unwrap();
@@ -866,6 +867,29 @@ fn test_b2_1_fuzz_seed_corpora_and_structure_aware_targets() {
         let mut u = Unstructured::new(&seed_blob_rt);
         let pairs = Vec::<(Vec<u8>, Vec<u8>)>::arbitrary(&mut u).unwrap();
         assert!(!pairs.is_empty());
+    }
+
+    // 14. fuzz_minimal_dawg: real MinimalDawg (ZMDW v1) wire image covering all 5 state classes
+    let mdawg_keys: Vec<Vec<u8>> = vec![
+        b"".to_vec(),
+        b"alpha".to_vec(),
+        b"alpha/0".to_vec(),
+        b"alpha/1".to_vec(),
+        b"beta".to_vec(),
+        b"beta\x00".to_vec(),
+        b"gamma_z".to_vec(),
+    ];
+    let mdawg_built = MinimalDawg::build_from_sorted(&mdawg_keys).unwrap();
+    let seed_mdawg = write_or_load_seed("fuzz_minimal_dawg", Some(mdawg_built.as_bytes().to_vec()));
+    {
+        let parsed = MinimalDawg::from_bytes(&seed_mdawg)
+            .expect("fuzz_minimal_dawg seed must pass ZMDW v1 2-pass validation");
+        assert_eq!(parsed.len(), mdawg_keys.len());
+        assert_eq!(parsed.iter().collect::<Vec<_>>(), mdawg_keys);
+        for k in &mdawg_keys {
+            assert!(parsed.contains(k));
+        }
+        assert!(!parsed.contains(b"missing"));
     }
 }
 
@@ -1624,4 +1648,111 @@ fn test_golden_zh4x_v1_and_ztns_v1_wire_headers_and_determinism() {
         "ZTNS v1 golden bytes drifted"
     );
     assert_eq!(tans_decompress(&tans_a).unwrap(), sample);
+}
+
+#[test]
+fn test_golden_zmdw_v1_wire_format_and_determinism() {
+    use zipora::fsa::{MINIMAL_DAWG_MAGIC, MINIMAL_DAWG_VERSION, MinimalDawg};
+
+    // 1. Empty DAWG [] (20 B)
+    const EXPECTED_EMPTY_20B: &[u8] = &[
+        0x5a, 0x4d, 0x44, 0x57, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    // 2. Singleton empty key [b""] (21 B)
+    const EXPECTED_SINGLE_EMPTY_21B: &[u8] = &[
+        0x5a, 0x4d, 0x44, 0x57, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    // 3. Full 5-class + both-Multi-modes vector:
+    //    keys = [b"", b"ax", b"byz", b"c", b"c\x00", b"dm", b"dn"] (7 keys, root_offset = 20, 7 states, 41 B)
+    const EXPECTED_FULL_41B: &[u8] = &[
+        0x5a, 0x4d, 0x44, 0x57, 0x01, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x97, 0x99, 0x5a, 0x00, 0xcb, 0x06, 0x6d, 0x6e, 0x00,
+        0xd8, 0x0a, 0x08, 0x06, 0x01, 0x61, 0x62, 0x63, 0x64, 0x02, 0xd1,
+    ];
+
+    struct GoldenCase<'a> {
+        name: &'a str,
+        keys: &'a [&'a [u8]],
+        expected_bytes: &'a [u8],
+        expected_states: usize,
+        expected_root_off: u32,
+        absent_keys: &'a [&'a [u8]],
+    }
+
+    let cases = [
+        GoldenCase {
+            name: "empty",
+            keys: &[],
+            expected_bytes: EXPECTED_EMPTY_20B,
+            expected_states: 0,
+            expected_root_off: 0,
+            absent_keys: &[b"", b"a"],
+        },
+        GoldenCase {
+            name: "singleton_empty_key",
+            keys: &[b""],
+            expected_bytes: EXPECTED_SINGLE_EMPTY_21B,
+            expected_states: 1,
+            expected_root_off: 0,
+            absent_keys: &[b"a", b"\x00"],
+        },
+        GoldenCase {
+            name: "full_5_class_41b",
+            keys: &[b"", b"ax", b"byz", b"c", b"c\x00", b"dm", b"dn"],
+            expected_bytes: EXPECTED_FULL_41B,
+            expected_states: 7,
+            expected_root_off: 20,
+            absent_keys: &[b"a", b"ay", b"by", b"c\x01", b"d", b"do", b"e"],
+        },
+    ];
+
+    for GoldenCase {
+        name,
+        keys,
+        expected_bytes,
+        expected_states,
+        expected_root_off,
+        absent_keys,
+    } in cases
+    {
+        let a = MinimalDawg::build_from_sorted(keys).unwrap();
+        let b = MinimalDawg::build_from_sorted(keys).unwrap();
+        assert_eq!(
+            a.as_bytes(),
+            b.as_bytes(),
+            "ZMDW v1 encoding for `{name}` must be deterministic"
+        );
+        assert_eq!(
+            a.as_bytes(),
+            expected_bytes,
+            "ZMDW v1 golden bytes drifted for `{name}`"
+        );
+
+        // Verify exact header field slices
+        assert_eq!(&expected_bytes[0..4], &MINIMAL_DAWG_MAGIC);
+        assert_eq!(expected_bytes[4], MINIMAL_DAWG_VERSION);
+        assert_eq!(expected_bytes[5], 0);
+        assert_eq!(&expected_bytes[6..8], &0u16.to_le_bytes());
+        assert_eq!(&expected_bytes[8..16], &(keys.len() as u64).to_le_bytes());
+        assert_eq!(&expected_bytes[16..20], &expected_root_off.to_le_bytes());
+
+        // Independently decode pinned literal bytes and verify against literal expected keys
+        let parsed = MinimalDawg::from_bytes(expected_bytes)
+            .expect("pinned ZMDW v1 golden bytes must decode cleanly");
+        assert_eq!(parsed, a);
+        assert_eq!(parsed.len(), keys.len());
+        assert_eq!(parsed.num_states(), expected_states);
+        assert_eq!(parsed.mem_size(), expected_bytes.len());
+
+        let expected_owned: Vec<Vec<u8>> = keys.iter().map(|k| k.to_vec()).collect();
+        assert_eq!(parsed.iter().collect::<Vec<_>>(), expected_owned);
+        for &k in keys {
+            assert!(parsed.contains(k), "`{name}` must contain {k:?}");
+        }
+        for &neg in absent_keys {
+            assert!(!parsed.contains(neg), "`{name}` must not contain {neg:?}");
+        }
+    }
 }

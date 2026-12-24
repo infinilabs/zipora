@@ -21,6 +21,7 @@ Every persisted binary format in `zipora` obeys two mandatory invariants:
 | 8 | `ZReorderMap` | `src/blob_store/reorder_map.rs` | `sign` validated in `{-1i64, 1i64}` (`@8..16`) | `1` | `[size: u64 LE @0..8][sign: i64 LE @8..16]` + 5-byte 40-bit `(base << 1) \| is_single` + optional unsigned `var_uint` run-length stream | `16 B` |
 | 9 | `Huffman4x` (`ZH4X`) | `src/entropy/huffman_4x.rs` | `"ZH4X"` (`@0..4`) | `1` (`u8` `@4`) | `flags` (`@5`, bits `0..2`: `0`=empty, `1`=RLE, `2`=raw, `3`=4-stream Huffman; bits `2..8`=0) | `10 B` (+ mode-3 table & `3 × u32 LE` stream lengths) |
 | 10 | `Tans` (`ZTNS`) | `src/entropy/tans.rs` | `"ZTNS"` (`@0..4`) | `1` (`u8` `@4`) | `flags` (`@5`, bits `0..2`: `0`=empty, `1`=RLE, `2`=raw, `3`=4-state `table_log=11` tANS; bits `2..8`=0) | `10 B` (+ mode-3 32 B bitmap, 12-bit counts, `4 × u16 LE` states) |
+| 11 | `MinimalDawg` (`ZMDW`) | `src/fsa/minimal_dawg.rs` | `"ZMDW"` (`@0..4`) | `1` (`u8` `@4`) | `flags = 0` (`@5`), `reserved = 0u16 LE` (`@6..8`) | `20 B` (+ last-byte-addressed acyclic DFA state payload) |
 
 ---
 
@@ -196,6 +197,73 @@ Element payload starts at `data_offset::<T>() = 80.div_ceil(align_of::<T>().max(
 | Next `(k*12).div_ceil(8) B` | packed 12-bit | `[u12; k]` | `norm_counts` | Pairs `(a, b)` packed into 3 B (`[a & 0xFF, (a>>8 & 0xF) \| (b & 0xF)<<4, b>>4]`; odd tail 2 B with high nibble `0`); each `1..2048`, sum `== 2048` |
 | Next `8 B` (mode `3`) | 8 B | `[u16 LE; 4]` | `initial_states` | 4 initial states, each `< 2048` |
 | Remaining (mode `3`) | `>= 1 B` | bitstream | `bitstream` | Single shared backward bitstream with MSB sentinel `1` bit. Ascending-slot `DTable` (`step = 1283`) guarantees `new_state < s` on every `0`-bit step. Pre-allocation check: `original_len <= stream_bits + 4` when `max_freq <= 1024`, else `original_len <= (stream_bits + 4) * 2048`. |
+
+---
+
+### 2.11 `MinimalDawg` (`ZMDW` v1, 20 B Header + Last-Byte-Addressed Acyclic DFA)
+**Source**: [`src/fsa/minimal_dawg.rs`](../src/fsa/minimal_dawg.rs) (`MinimalDawgBuilder::finish`, `MinimalDawg::from_bytes`)
+
+`MinimalDawg` encodes a static sorted set of byte keys as a last-byte-addressed acyclic DFA built via online suffix-state deduplication over a bounded 4-way set-associative MRU registry (default `reg_bits = 16`, configurable `10..=24`). The emitted automaton is **minimal when the registry holds every state, otherwise near-minimal**.
+
+#### 20-Byte Little-Endian Header & Valid `root_offset == 0` Contract
+
+| Offset | Size | Type | Field | Exact Encoding |
+|--------|------|------|-------|----------------|
+| `0..4` | 4 B | `[u8; 4]` | `magic` | `b"ZMDW"` (`MINIMAL_DAWG_MAGIC`) |
+| `4..5` | 1 B | `u8` | `version` | `1` (`MINIMAL_DAWG_VERSION`) |
+| `5..6` | 1 B | `u8` | `flags` | `0` (non-zero rejected) |
+| `6..8` | 2 B | `u16` LE | `reserved` | `0u16.to_le_bytes()` (non-zero rejected) |
+| `8..16` | 8 B | `u64` LE | `num_keys` | Distinct key count (`usize::try_from(num_keys)` checked on load) |
+| `16..20` | 4 B | `u32` LE | `root_offset` | Payload-relative byte offset of the last byte of the root state |
+
+Two distinct valid images carry `root_offset == 0`:
+
+| Case | `num_keys` | Payload (`L` bytes) | `root_offset` | Validation Rule |
+|------|------------|---------------------|---------------|-----------------|
+| Empty DAWG (`[]`) | `0` | `[]` (`L = 0`) | `0` | Accepted immediately (`num_states = 0`, `20 B`). Any `num_keys == 0` with `L > 0` or `root_offset != 0` is rejected. |
+| Singleton empty key (`[b""]`) | `1` | `[0x00]` (`L = 1`) | `0` | `root_offset == L - 1 == 0`; passes through Pass 1 + Pass 2 (`num_states = 1`, `21 B`). |
+| General non-empty (`num_keys >= 1`) | `>= 1` | `L >= 2`, `payload[0] == 0x00` | `L - 1` | `L <= u32::MAX`, `root_offset == L - 1`, validated via Pass 1 + Pass 2. |
+
+#### Last-Byte-Addressed State Classes (5 Valid Classes)
+
+Every state occupies a contiguous byte span `[start..=addr]` with its tag byte at the highest offset `addr`. Tag bytes are interpreted **only** at state ends (`0x00` is a valid transition label or delta byte inside multi-byte states, and is forbidden as a state-end tag at any `addr > 0`). Every transition target satisfies `target < start`, structurally enforcing acyclicity.
+
+| Tag Range | Class | Layout (`[start..=addr]`) | Semantics & Constraints |
+|-----------|-------|---------------------------|-------------------------|
+| `0x00` | Singleton final leaf | `[0x00]` (`1 B`) | `is_final = true`, `0` transitions. Valid only at `addr == 0`; forbidden as a state-end tag at `addr > 0`. |
+| `0x01..=0x5F` | `OneTransNext` | `[tag]` (`1 B`) | `is_final = false`, `label = tag + 0x1F` (`0x20..=0x7E`), `target = addr - 1`. Requires `addr >= 1`. |
+| `0x60..=0x7F` | Reserved | — | Rejected by `from_bytes` in v1. |
+| `0x80..=0xBF` | `OneTransToLeaf` | `[tag]` (`1 B`) | `is_final = false`, `label = LEAF_DECODE_LUT[tag - 0x80]`, `target = 0`. Requires `addr >= 1`. |
+| `0xC0..=0xCF` | `OneTransGeneral` | `[delta: w B][label: 1 B][tag: 1 B]` | Bit `0` = `is_final`; bits `1..4` = `w_code ∈ 0..=5` (`0`: `w = 0`, `target = start - 1 == addr - 2`; `1..=4`: `w = w_code`, LE `delta ∈ 1..=start`, `target = start - delta`; `5`: `w = 0`, `target = 0`; `6..=7` reserved/rejected). Requires `start >= 1`. Any `u8` (including `0x00`) is valid for `label`. |
+| `0xD0..=0xDF` | `Multi` | `[deltas: (1 or n) * w B][labels: n B][n_minus_2: 1 B][tag: 1 B]` | `n_minus_2 <= 254` (`n = n_minus_2 + 2 ∈ 2..=256`; `n_minus_2 == 255` rejected before computing `state_len`). Bit `0` = `is_final`; bits `1..3` = `w - 1` (`w ∈ 1..=4`); bit `3` = `shared_target` (`1` delta shared by all `n` labels if `1`, else `n` deltas). `labels` must be strictly ascending (`0x00` allowed first); each LE `delta ∈ 1..=start`, `target = start - delta`. Requires `start >= 1`. |
+| `0xE0..=0xFF` | Reserved | — | Rejected by `from_bytes` in v1. |
+
+#### Frozen 64-Byte `OneTransToLeaf` Bijection (`0x80..=0xBF`)
+
+| Tag Range | Count | Decoded Label Bytes | Notes |
+|-----------|-------|---------------------|-------|
+| `0x80..=0x99` | 26 | `0x61..=0x7A` (`'a'..='z'`) | Lowercase ASCII letters in order |
+| `0x9A..=0xA3` | 10 | `0x30..=0x39` (`'0'..='9'`) | ASCII decimal digits in order |
+| `0xA4..=0xBD` | 26 | `0x41..=0x5A` (`'A'..='Z'`) | Uppercase ASCII letters in order |
+| `0xBE` | 1 | `0x2F` (`'/'`) | Path separator |
+| `0xBF` | 1 | `0x5F` (`'_'`) | Identifier underscore |
+| All other 192 bytes | 192 | Sentinel `0x00` in encode LUT | Not representable as `OneTransToLeaf` |
+
+#### Canonical Encoder Precedence (Deterministic Wire Output)
+
+| State Shape | Precedence Rule |
+|-------------|-----------------|
+| `transitions.is_empty()` (`is_final == true`) | Reuse singleton leaf `addr = 0` without emitting bytes. |
+| Unary (`transitions.len() == 1`) at `start >= 1` | 1. `!is_final && target == 0 && LEAF_ENCODE_LUT[label] != 0` → `1 B` `OneTransToLeaf`. 2. Else `!is_final && target == start - 1 && (0x20..=0x7E).contains(&label)` → `1 B` `OneTransNext` (`tag = label - 0x1F`). 3. Else `OneTransGeneral`: `target == 0` → `w_code = 5` (`[label, 0xCA \| is_final]`, chosen ahead of `w_code = 0` when `start == 1`); else `target == start - 1` → `w_code = 0` (`[label, 0xC0 \| is_final]`); else `delta = start - target >= 2` with minimal `w ∈ 1..=4`. |
+| Multi (`2..=256` transitions) at `start >= 1` | `shared = all targets equal`; `max_delta = max_i (start - target_i) >= 1`; minimal `w ∈ 1..=4`; emit `1` or `n` LE deltas, strictly ascending `labels`, `(n - 2) as u8`, and `0xD0 \| (shared << 3) \| ((w - 1) << 1) \| is_final`. |
+
+#### 2-Pass Validation & Temporary Requested Storage (`from_bytes`)
+
+| Payload Size `L` | Pass 1 (Right-to-Left Scan) | Pass 2 (Bottom-Up Path Count) | Exact Temporary Requested Array Storage (Excl. Allocator Metadata) |
+|------------------|-----------------------------|-------------------------------|--------------------------------------------------------------------|
+| `L = 0` | Empty header check (`num_keys == 0`, `root_offset == 0`) | Skipped | `0 B` |
+| `1 <= L <= 64` | Partitions `[0..L)` right-to-left into `S <= L` states, marking ends in a stack `u64` scalar mask (`0 B` heap, no rank table); checks opcodes, lengths, ascending labels, `delta ∈ 1..=start`, and `0x00` strictly at `addr == 0`. | Iterates a working copy of the immutable `u64` mask; resolves each target via `(valid_ends & (1u64 << target)) != 0` and `(valid_ends & ((1u64 << target) - 1)).count_ones()`; accumulates `path_counts: Vec<u64>` with `checked_mul`/`checked_add`; verifies `path_counts.last() == Some(header.num_keys)`. | `8 * S` bytes (strictly `<= 8 * S + floor(5 * L / 8)`) |
+| `L > 64` | Same state partition into heap `valid_ends: Vec<u64>` (`words = ceil(L / 64)`) allocated with `try_reserve_exact`. | Builds `block_rank: Vec<u32>` (`4 * words` B) and `path_counts: Vec<u64>` (`8 * S` B) with `try_reserve_exact`; resolves each target against immutable `valid_ends` + `block_rank`; accumulates checked `u64` path counts and reconciles root count with `header.num_keys`. | `8 * S + 12 * ceil(L / 64)` bytes (`1.5 bits/byte` overhead asymptotically as `L -> ∞`; strictly `<= 8 * S + 5 * L / 8` for every `L >= 65`) |
 
 ---
 

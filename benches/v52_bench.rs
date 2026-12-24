@@ -59,7 +59,7 @@ fn main() {
         wait_for_quiet_host_and_repin(12_000, true);
     }
 
-    let mut records = Vec::with_capacity(64);
+    let mut records = Vec::with_capacity(96);
     let mut space_metrics = BTreeMap::new();
     let sizes = if smoke_mode {
         SuiteSizes::smoke()
@@ -89,6 +89,11 @@ fn main() {
     if run_cat("search") {
         trim_allocator_arena();
         bench_v52_search(&mut records, &mut space_metrics, sizes);
+        maybe_repin_self_within_ccd();
+    }
+    if run_cat("tries") {
+        trim_allocator_arena();
+        bench_v52_tries(&mut records, &mut space_metrics, sizes);
         maybe_repin_self_within_ccd();
     }
 
@@ -124,6 +129,8 @@ fn main() {
             "huffman-compress",
             "constriction",
             "tantivy",
+            "fst",
+            "qp-trie",
         ]),
         dataset_sizes: sizes.to_map(),
         space_metrics,

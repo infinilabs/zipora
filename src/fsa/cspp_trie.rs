@@ -3,6 +3,7 @@
 //! A high-performance, path-compressed radix trie designed for memory efficiency
 //! and concurrent read/write access. Ported from the C++ `topling-zip` reference.
 
+use crate::error::{Result, ZiporaError};
 use bytemuck::{Pod, Zeroable};
 
 pub const ALIGN_SIZE: usize = 4;
@@ -726,6 +727,70 @@ pub struct CsppTrie {
     lazy_free_list: Vec<LazyFreeItem>,
 }
 
+/// Explicit stack frame for non-recursive bulk construction from sorted keys.
+struct BuildFrame {
+    parent_child_slot: u32,
+    start: usize,
+    end: usize,
+    depth: usize,
+}
+
+#[inline]
+fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    let mut n = 0usize;
+    let (ca, _) = a.as_chunks::<8>();
+    let (cb, _) = b.as_chunks::<8>();
+    for (xa, xb) in ca.iter().zip(cb.iter()) {
+        if xa == xb {
+            n += 8;
+        } else {
+            return n + xa.iter().zip(xb.iter()).take_while(|(x, y)| x == y).count();
+        }
+    }
+    n + a[n..]
+        .iter()
+        .zip(b[n..].iter())
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+fn partition_by_byte<'a, F: Fn(usize) -> &'a [u8]>(
+    key_at: &F,
+    start: usize,
+    end: usize,
+    depth: usize,
+    groups: &mut Vec<(u8, usize, usize)>,
+) {
+    groups.clear();
+    let mut cur = start;
+    while cur < end {
+        let ch = key_at(cur)[depth];
+        let sub_end = if key_at(end - 1)[depth] == ch {
+            end
+        } else if end - cur <= 32 {
+            let mut p = cur + 1;
+            while p < end && key_at(p)[depth] == ch {
+                p += 1;
+            }
+            p
+        } else {
+            let mut lo = cur + 1;
+            let mut hi = end;
+            while lo < hi {
+                let mid = lo + ((hi - lo) >> 1);
+                if key_at(mid)[depth] == ch {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+        groups.push((ch, cur, sub_end));
+        cur = sub_end;
+    }
+}
+
 impl CsppTrie {
     pub fn new(valsize: usize) -> Self {
         assert!(
@@ -747,6 +812,394 @@ impl CsppTrie {
         };
         trie.init_root();
         trie
+    }
+
+    /// Build a key-set CSPP trie (`valsize = 0`) from non-decreasing
+    /// lexicographically sorted keys, deduplicating adjacent equal keys.
+    ///
+    /// Uses an explicit heap-allocated stack (no recursion) and allocates every
+    /// trie node once at its exact final layout, guaranteeing zero memory
+    /// fragmentation (`mem_frag_size() == 0`) while remaining fully compatible
+    /// with [`lookup`](Self::lookup), [`contains`](Self::contains),
+    /// [`CsppTrieIterator`], and subsequent dynamic [`insert`](Self::insert)
+    /// calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ZiporaError::InvalidData`] if any key is strictly less than
+    /// the preceding key (`keys[i - 1] > keys[i]`) or if the resulting node
+    /// pool would exceed the 32-bit state address space.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zipora::fsa::cspp_trie::CsppTrie;
+    ///
+    /// let keys: [&[u8]; 4] = [b"alpha", b"alpha", b"alpine", b"beta"];
+    /// let trie = CsppTrie::build_from_sorted(&keys)?;
+    /// assert_eq!(trie.num_words(), 3);
+    /// assert_eq!(trie.mem_frag_size(), 0);
+    /// assert!(trie.contains(b"alpine"));
+    /// assert!(!trie.contains(b"alp"));
+    /// # Ok::<(), zipora::ZiporaError>(())
+    /// ```
+    pub fn build_from_sorted(keys: &[&[u8]]) -> Result<Self> {
+        for (i, w) in keys.windows(2).enumerate() {
+            if w[0] > w[1] {
+                return Err(ZiporaError::invalid_data(format!(
+                    "CsppTrie::build_from_sorted: keys are not sorted at index {}",
+                    i + 1
+                )));
+            }
+        }
+        Self::build_from_sorted_inner(keys.len(), 0, 0, |i| keys[i], |_, _, _| {})
+    }
+
+    /// Build a key-value CSPP trie (`valsize = size_of::<T>()`) from strictly
+    /// increasing lexicographically sorted `(key, value)` pairs.
+    ///
+    /// Uses an explicit heap-allocated stack (no recursion) and allocates every
+    /// trie node once at its exact final layout, guaranteeing zero memory
+    /// fragmentation (`mem_frag_size() == 0`) while remaining fully compatible
+    /// with [`lookup`](Self::lookup),
+    /// [`get_value_by_key`](Self::get_value_by_key), [`CsppTrieIterator`], and
+    /// subsequent dynamic [`insert`](Self::insert) calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ZiporaError::InvalidData`] if:
+    /// - keys are out of order or duplicated (`entries[i - 1].0 >= entries[i].0`),
+    /// - `size_of::<T>() > u32::MAX as usize`,
+    /// - `entries.len() + 1 > u32::MAX as usize` or value arena sizing overflows, or
+    /// - the resulting node pool would exceed the 32-bit state address space.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zipora::fsa::cspp_trie::CsppTrie;
+    ///
+    /// let entries: [(&[u8], u64); 3] = [(b"", 7), (b"alpha", 10), (b"beta", 20)];
+    /// let trie = CsppTrie::build_from_sorted_with_values(&entries)?;
+    /// assert_eq!(trie.num_words(), 3);
+    /// assert_eq!(trie.mem_frag_size(), 0);
+    /// assert_eq!(trie.get_value_by_key::<u64>(b""), Some(7));
+    /// assert_eq!(trie.get_value_by_key::<u64>(b"alpha"), Some(10));
+    /// # Ok::<(), zipora::ZiporaError>(())
+    /// ```
+    pub fn build_from_sorted_with_values<T: bytemuck::Pod>(entries: &[(&[u8], T)]) -> Result<Self> {
+        let valsize = std::mem::size_of::<T>();
+        if valsize > u32::MAX as usize {
+            return Err(ZiporaError::invalid_data(
+                "CsppTrie::build_from_sorted_with_values: value size exceeds u32::MAX",
+            ));
+        }
+        if entries
+            .len()
+            .checked_add(1)
+            .is_none_or(|n| n > u32::MAX as usize)
+        {
+            return Err(ZiporaError::invalid_data(
+                "CsppTrie::build_from_sorted_with_values: entry count exceeds u32::MAX",
+            ));
+        }
+        let Some(values_bytes) = entries
+            .len()
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(valsize))
+        else {
+            return Err(ZiporaError::invalid_data(
+                "CsppTrie::build_from_sorted_with_values: value arena byte size overflow",
+            ));
+        };
+        for (i, w) in entries.windows(2).enumerate() {
+            if w[0].0 >= w[1].0 {
+                return Err(ZiporaError::invalid_data(format!(
+                    "CsppTrie::build_from_sorted_with_values: keys must be strictly increasing at index {}",
+                    i + 1
+                )));
+            }
+        }
+        let values_reserve = values_bytes.saturating_sub(valsize);
+        Self::build_from_sorted_inner(
+            entries.len(),
+            valsize,
+            values_reserve,
+            |i| entries[i].0,
+            |trie, vp, idx| {
+                trie.set_value(vp, entries[idx].1);
+            },
+        )
+    }
+
+    fn bump_alloc_slots(&mut self, slots: usize) -> Result<u32> {
+        let pos = self.mempool.len();
+        let Some(end) = pos
+            .checked_add(slots)
+            .filter(|&end| end < NIL_STATE as usize)
+        else {
+            return Err(ZiporaError::invalid_data(
+                "CsppTrie::build_from_sorted: mempool slot count exceeds u32 address space",
+            ));
+        };
+        self.mempool.resize(end, PatriciaNode::empty());
+        Ok(pos as u32)
+    }
+
+    fn write_zpath_slots(&mut self, slot_start: usize, zpath: &[u8]) {
+        let (chunks, rem) = zpath.as_chunks::<4>();
+        for (i, &bytes) in chunks.iter().enumerate() {
+            self.mempool[slot_start + i] = PatriciaNode { bytes };
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 4];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.mempool[slot_start + chunks.len()] = PatriciaNode { bytes: tail };
+        }
+    }
+
+    fn build_from_sorted_inner<'a, K, V>(
+        len: usize,
+        valsize: usize,
+        values_reserve: usize,
+        key_at: K,
+        mut write_val: V,
+    ) -> Result<Self>
+    where
+        K: Fn(usize) -> &'a [u8],
+        V: FnMut(&mut Self, usize, usize),
+    {
+        let mut trie = Self::new(valsize);
+        if len == 0 {
+            return Ok(trie);
+        }
+
+        let target_slots = 258usize.saturating_add(len.saturating_mul(3));
+        if target_slots > trie.mempool.len() {
+            trie.mempool.reserve(target_slots - trie.mempool.len());
+        }
+        if values_reserve > 0 {
+            trie.values.reserve(values_reserve);
+        }
+
+        // Root (slot 0, cnt_type = 15, n_zpath_len = 0 always).
+        let mut cur = 0usize;
+        if key_at(0).is_empty() {
+            trie.mempool[0] = PatriciaNode {
+                meta: MetaInfo {
+                    flags: 15 | trie.final_flags(),
+                    n_zpath_len: 0,
+                    c_label: 256u16.to_ne_bytes(),
+                },
+            };
+            if valsize > 0 {
+                let (vp, val_idx) = trie.alloc_valpos();
+                trie.mempool[2 + 256] = PatriciaNode { child: val_idx };
+                write_val(&mut trie, vp, 0);
+            }
+            trie.n_words += 1;
+            cur += 1;
+            while cur < len && key_at(cur).is_empty() {
+                cur += 1;
+            }
+        }
+
+        if cur >= len {
+            return Ok(trie);
+        }
+
+        let mut groups: Vec<(u8, usize, usize)> = Vec::with_capacity(256);
+        partition_by_byte(&key_at, cur, len, 0, &mut groups);
+        trie.mempool[1] = PatriciaNode {
+            big: BigCount {
+                _unused: 0,
+                n_children: groups.len() as u16,
+            },
+        };
+
+        let mut stack: Vec<BuildFrame> = Vec::with_capacity(groups.len().max(64));
+        for &(ch, sub_start, sub_end) in groups.iter().rev() {
+            stack.push(BuildFrame {
+                parent_child_slot: 2 + u32::from(ch),
+                start: sub_start,
+                end: sub_end,
+                depth: 1,
+            });
+        }
+
+        while let Some(frame) = stack.pop() {
+            let first = key_at(frame.start);
+            let last = key_at(frame.end - 1);
+            let mut rem_lcp = common_prefix_len(&first[frame.depth..], &last[frame.depth..]);
+            let mut cur_depth = frame.depth;
+            let mut patch_slot = frame.parent_child_slot;
+
+            // Chain non-final cnt_type = 1 link nodes whenever LCP > MAX_ZPATH (254).
+            while rem_lcp > MAX_ZPATH {
+                let link_node = trie.bump_alloc_slots(2 + ((MAX_ZPATH + 3) >> 2))?;
+                let link_base = link_node as usize;
+                let step_label = first[cur_depth + MAX_ZPATH];
+                trie.mempool[link_base] = PatriciaNode {
+                    meta: MetaInfo {
+                        flags: 1,
+                        n_zpath_len: MAX_ZPATH as u8,
+                        c_label: [step_label, 0],
+                    },
+                };
+                trie.mempool[link_base + 1] = PatriciaNode { child: NIL_STATE };
+                trie.write_zpath_slots(link_base + 2, &first[cur_depth..cur_depth + MAX_ZPATH]);
+                trie.mempool[patch_slot as usize] = PatriciaNode { child: link_node };
+                trie.n_nodes += 1;
+
+                patch_slot = link_node + 1;
+                cur_depth += MAX_ZPATH + 1;
+                rem_lcp -= MAX_ZPATH + 1;
+            }
+
+            let zlen = rem_lcp;
+            let branch_depth = cur_depth + zlen;
+
+            let mut range_cur = frame.start;
+            let is_final = key_at(range_cur).len() == branch_depth;
+            let final_idx = range_cur;
+            if is_final {
+                range_cur += 1;
+                while range_cur < frame.end && key_at(range_cur).len() == branch_depth {
+                    range_cur += 1;
+                }
+            }
+
+            partition_by_byte(&key_at, range_cur, frame.end, branch_depth, &mut groups);
+            let k = groups.len();
+            let cnt_type: u8 = if k <= 6 {
+                k as u8
+            } else if k <= 16 {
+                7
+            } else {
+                8
+            };
+            let skip = SKIP_SLOTS[cnt_type as usize] as usize;
+            let zpath_slots = (zlen + 3) >> 2;
+            let val_slots = usize::from(is_final && valsize > 0);
+            let total_slots = skip + k + zpath_slots + val_slots;
+
+            let node = trie.bump_alloc_slots(total_slots)?;
+            let base = node as usize;
+            let final_bits = if is_final { trie.final_flags() } else { 0 };
+            let flags = cnt_type | final_bits;
+
+            match cnt_type {
+                0 => {
+                    trie.mempool[base] = PatriciaNode {
+                        meta: MetaInfo {
+                            flags,
+                            n_zpath_len: zlen as u8,
+                            c_label: [0, 0],
+                        },
+                    };
+                }
+                1 => {
+                    trie.mempool[base] = PatriciaNode {
+                        meta: MetaInfo {
+                            flags,
+                            n_zpath_len: zlen as u8,
+                            c_label: [groups[0].0, 0],
+                        },
+                    };
+                }
+                2 => {
+                    trie.mempool[base] = PatriciaNode {
+                        meta: MetaInfo {
+                            flags,
+                            n_zpath_len: zlen as u8,
+                            c_label: [groups[0].0, groups[1].0],
+                        },
+                    };
+                }
+                3..=6 => {
+                    trie.mempool[base] = PatriciaNode {
+                        meta: MetaInfo {
+                            flags,
+                            n_zpath_len: zlen as u8,
+                            c_label: [groups[0].0, groups[1].0],
+                        },
+                    };
+                    let mut extra = [0u8; 4];
+                    for (dst, &(ch, _, _)) in extra.iter_mut().zip(groups[2..].iter()) {
+                        *dst = ch;
+                    }
+                    trie.mempool[base + 1] = PatriciaNode { bytes: extra };
+                }
+                7 => {
+                    trie.mempool[base] = PatriciaNode {
+                        meta: MetaInfo {
+                            flags,
+                            n_zpath_len: zlen as u8,
+                            c_label: (k as u16).to_ne_bytes(),
+                        },
+                    };
+                    let mut lbls = [0u8; 16];
+                    for (dst, &(ch, _, _)) in lbls.iter_mut().zip(groups.iter()) {
+                        *dst = ch;
+                    }
+                    for (slot_off, &bytes) in lbls.as_chunks::<4>().0.iter().enumerate() {
+                        trie.mempool[base + 1 + slot_off] = PatriciaNode { bytes };
+                    }
+                }
+                _ => {
+                    // cnt_type == 8 (17..=256 children)
+                    trie.mempool[base] = PatriciaNode {
+                        meta: MetaInfo {
+                            flags,
+                            n_zpath_len: zlen as u8,
+                            c_label: (k as u16).to_ne_bytes(),
+                        },
+                    };
+                    let mut bmp = [0u8; 32];
+                    for &(ch, _, _) in &groups {
+                        bmp[(ch >> 3) as usize] |= 1u8 << (ch & 7);
+                    }
+                    let mut rank = [0u8; 4];
+                    let mut cumulative = 0u32;
+                    for (q, chunk) in bmp.as_chunks::<8>().0.iter().enumerate() {
+                        rank[q] = cumulative as u8;
+                        cumulative += chunk.iter().map(|b| b.count_ones()).sum::<u32>();
+                    }
+                    trie.mempool[base + 1] = PatriciaNode { bytes: rank };
+                    for (slot_off, &bytes) in bmp.as_chunks::<4>().0.iter().enumerate() {
+                        trie.mempool[base + 2 + slot_off] = PatriciaNode { bytes };
+                    }
+                }
+            }
+
+            if zlen > 0 {
+                trie.write_zpath_slots(base + skip + k, &first[cur_depth..branch_depth]);
+            }
+
+            if is_final {
+                if valsize > 0 {
+                    let (vp, val_idx) = trie.alloc_valpos();
+                    trie.mempool[base + skip + k + zpath_slots] = PatriciaNode { child: val_idx };
+                    write_val(&mut trie, vp, final_idx);
+                }
+                trie.n_words += 1;
+                trie.max_word_len = trie.max_word_len.max(branch_depth);
+            }
+
+            trie.mempool[patch_slot as usize] = PatriciaNode { child: node };
+            trie.n_nodes += 1;
+
+            let child_base = node + skip as u32;
+            for (i, &(_, sub_start, sub_end)) in groups.iter().enumerate().rev() {
+                stack.push(BuildFrame {
+                    parent_child_slot: child_base + i as u32,
+                    start: sub_start,
+                    end: sub_end,
+                    depth: branch_depth + 1,
+                });
+            }
+        }
+
+        Ok(trie)
     }
 
     #[inline(always)]
@@ -3118,5 +3571,703 @@ mod tests {
                 b[pos] ^= 0x01;
             }
         }
+    }
+
+    // ========== Bulk Sorted Construction Tests (Step 2.2.1) ==========
+
+    fn collect_iter_words(trie: &CsppTrie) -> Vec<Vec<u8>> {
+        let mut iter = CsppTrieIterator::<u32>::new(trie);
+        let mut out = Vec::new();
+        if iter.seek_begin() {
+            out.push(iter.word().to_vec());
+            while iter.incr() {
+                out.push(iter.word().to_vec());
+            }
+        }
+        out
+    }
+
+    fn collect_iter_entries<T: bytemuck::Pod>(trie: &CsppTrie) -> Vec<(Vec<u8>, T)> {
+        let mut iter = CsppTrieIterator::<T>::new(trie);
+        let mut out = Vec::new();
+        if iter.seek_begin() {
+            out.push((iter.word().to_vec(), iter.value().expect("valid iter pos")));
+            while iter.incr() {
+                out.push((iter.word().to_vec(), iter.value().expect("valid iter pos")));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_cspp_build_from_sorted_empty_and_empty_key() {
+        // 1. Empty slice -> empty key-set trie.
+        let empty = CsppTrie::build_from_sorted(&[]).unwrap();
+        assert_eq!(empty.num_words(), 0);
+        assert_eq!(empty.n_nodes, 1);
+        assert_eq!(empty.max_word_len, 0);
+        assert_eq!(empty.mem_frag_size(), 0);
+        assert!(!empty.contains(b""));
+        assert!(!empty.contains(b"a"));
+        assert!(collect_iter_words(&empty).is_empty());
+
+        // 2. Singleton empty key `[b""]`.
+        let only_empty = CsppTrie::build_from_sorted(&[b"".as_slice()]).unwrap();
+        assert_eq!(only_empty.num_words(), 1);
+        assert_eq!(only_empty.n_nodes, 1);
+        assert_eq!(only_empty.max_word_len, 0);
+        assert_eq!(only_empty.mem_frag_size(), 0);
+        assert!(only_empty.contains(b""));
+        assert_eq!(only_empty.lookup(b""), Some(0));
+        assert!(!only_empty.contains(b"a"));
+        assert_eq!(collect_iter_words(&only_empty), vec![b"".to_vec()]);
+
+        // 3. Adjacent duplicate empty keys and non-empty keys deduplicated.
+        let dedup = CsppTrie::build_from_sorted(&[b"".as_slice(), b"", b"a", b"a", b"ab"]).unwrap();
+        assert_eq!(dedup.num_words(), 3);
+        assert_eq!(dedup.max_word_len, 2);
+        assert_eq!(dedup.mem_frag_size(), 0);
+        assert!(dedup.contains(b""));
+        assert!(dedup.contains(b"a"));
+        assert!(dedup.contains(b"ab"));
+        assert!(!dedup.contains(b"b"));
+        assert_eq!(
+            collect_iter_words(&dedup),
+            vec![b"".to_vec(), b"a".to_vec(), b"ab".to_vec()]
+        );
+
+        // 4. Empty valued trie.
+        let empty_val = CsppTrie::build_from_sorted_with_values::<u64>(&[]).unwrap();
+        assert_eq!(empty_val.num_words(), 0);
+        assert_eq!(empty_val.n_nodes, 1);
+        assert_eq!(empty_val.mem_frag_size(), 0);
+        assert!(!empty_val.contains(b""));
+
+        // 5. Singleton empty key with value.
+        let single_empty_val =
+            CsppTrie::build_from_sorted_with_values::<u64>(&[(b"", 42)]).unwrap();
+        assert_eq!(single_empty_val.num_words(), 1);
+        assert_eq!(single_empty_val.mem_frag_size(), 0);
+        assert_eq!(single_empty_val.get_value_by_key::<u64>(b""), Some(42));
+        assert_eq!(single_empty_val.get_value_by_key::<u64>(b"a"), None);
+        assert_eq!(
+            collect_iter_entries::<u64>(&single_empty_val),
+            vec![(b"".to_vec(), 42)]
+        );
+
+        // 6. Empty key plus non-empty key with values.
+        let with_vals =
+            CsppTrie::build_from_sorted_with_values::<u64>(&[(b"".as_slice(), 7), (b"a", 9)])
+                .unwrap();
+        assert_eq!(with_vals.num_words(), 2);
+        assert_eq!(with_vals.mem_frag_size(), 0);
+        assert_eq!(with_vals.get_value_by_key::<u64>(b""), Some(7));
+        assert_eq!(with_vals.get_value_by_key::<u64>(b"a"), Some(9));
+        assert_eq!(with_vals.get_value_by_key::<u64>(b"b"), None);
+        assert_eq!(
+            collect_iter_entries::<u64>(&with_vals),
+            vec![(b"".to_vec(), 7), (b"a".to_vec(), 9)]
+        );
+    }
+
+    #[test]
+    fn test_cspp_build_from_sorted_rejects_unsorted_and_value_duplicates() {
+        assert!(matches!(
+            CsppTrie::build_from_sorted(&[b"b", b"a"]),
+            Err(crate::error::ZiporaError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            CsppTrie::build_from_sorted(&[b"a", b"c", b"b"]),
+            Err(crate::error::ZiporaError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            CsppTrie::build_from_sorted(&[b"a".as_slice(), b""]),
+            Err(crate::error::ZiporaError::InvalidData { .. })
+        ));
+
+        // Adjacent duplicate keys are accepted and deduplicated in build_from_sorted.
+        let dup_ok = CsppTrie::build_from_sorted(&[b"dup", b"dup"]).unwrap();
+        assert_eq!(dup_ok.num_words(), 1);
+        assert!(dup_ok.contains(b"dup"));
+
+        // Unsorted keys rejected in build_from_sorted_with_values.
+        assert!(matches!(
+            CsppTrie::build_from_sorted_with_values::<u64>(&[(b"b", 1), (b"a", 2)]),
+            Err(crate::error::ZiporaError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            CsppTrie::build_from_sorted_with_values::<()>(&[(b"b", ()), (b"a", ())]),
+            Err(crate::error::ZiporaError::InvalidData { .. })
+        ));
+
+        // Duplicate keys rejected in build_from_sorted_with_values (both valued and ZST `()`).
+        assert!(matches!(
+            CsppTrie::build_from_sorted_with_values::<u64>(&[(b"a", 1), (b"a", 2)]),
+            Err(crate::error::ZiporaError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            CsppTrie::build_from_sorted_with_values::<u64>(&[(b"", 1), (b"", 2)]),
+            Err(crate::error::ZiporaError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            CsppTrie::build_from_sorted_with_values::<()>(&[(b"a", ()), (b"a", ())]),
+            Err(crate::error::ZiporaError::InvalidData { .. })
+        ));
+    }
+
+    #[test]
+    fn test_cspp_build_from_sorted_all_cnt_types_and_full_256_bitmap() {
+        // Build one branch node for each child-count regime under distinct root bytes:
+        // (root_byte, n_children, expected_cnt_type)
+        let specs: &[(u8, usize, u8)] = &[
+            (1, 0, 0),
+            (2, 1, 1),
+            (3, 2, 2),
+            (4, 3, 3),
+            (5, 4, 4),
+            (6, 5, 5),
+            (7, 6, 6),
+            (8, 7, 7),
+            (9, 16, 7),
+            (10, 17, 8),
+            (11, 256, 8),
+        ];
+
+        let mut owned_keys: Vec<Vec<u8>> = Vec::new();
+        for &(root_ch, k, _) in specs {
+            if k == 0 {
+                owned_keys.push(vec![root_ch, b'p']);
+            } else if k == 1 {
+                // Make the branch node final so it keeps cnt_type = 1 instead of collapsing to leaf.
+                owned_keys.push(vec![root_ch, b'p']);
+                owned_keys.push(vec![root_ch, b'p', 0x42]);
+            } else if k == 256 {
+                for b in 0u8..=255u8 {
+                    owned_keys.push(vec![root_ch, b'p', b]);
+                }
+            } else {
+                // Spread labels across quartiles so bitmap/rank paths get non-zero higher quartiles.
+                let step = 256 / k;
+                for i in 0..k {
+                    owned_keys.push(vec![root_ch, b'p', (i * step) as u8]);
+                }
+            }
+        }
+        owned_keys.sort();
+        let refs: Vec<&[u8]> = owned_keys.iter().map(|k| k.as_slice()).collect();
+
+        let sorted_trie = CsppTrie::build_from_sorted(&refs).unwrap();
+        assert_eq!(sorted_trie.mem_frag_size(), 0);
+        assert_eq!(sorted_trie.num_words(), owned_keys.len());
+
+        // Inspect every branch node's exact cnt_type, child count, well-formedness, and 256-child rank.
+        assert!(sorted_trie.node_view(INITIAL_STATE).is_well_formed());
+        for &(root_ch, k, expected_cnt_type) in specs {
+            let state = sorted_trie.state_move(INITIAL_STATE, root_ch);
+            assert_ne!(state, NIL_STATE);
+            let view = sorted_trie.node_view(state);
+            assert!(
+                view.is_well_formed(),
+                "branch for root_ch={root_ch} k={k} must be well-formed"
+            );
+            assert_eq!(view.cnt_type(), expected_cnt_type);
+            assert_eq!(view.n_children(), k);
+            assert_eq!(view.zpath_slice(), b"p");
+            if k == 256 {
+                assert_eq!(view.bytes(1), [0, 64, 128, 192]);
+            }
+            let mut visited = 0usize;
+            view.for_each_child(|_, child| {
+                assert!(sorted_trie.node_view(child).is_well_formed());
+                visited += 1;
+            });
+            assert_eq!(visited, k);
+        }
+
+        // Verify exact parity with dynamic CsppTrie::insert.
+        let mut inserted_trie = CsppTrie::new(0);
+        for &k in &refs {
+            inserted_trie.insert(k);
+        }
+        assert_eq!(sorted_trie.num_words(), inserted_trie.num_words());
+        for &k in &refs {
+            assert!(sorted_trie.contains(k));
+            assert!(inserted_trie.contains(k));
+            assert_eq!(sorted_trie.lookup(k), inserted_trie.lookup(k));
+        }
+        // Negative probes: missing labels, prefixes, and extensions.
+        for &(root_ch, k, _) in specs {
+            assert!(!sorted_trie.contains(&[root_ch]));
+            if k > 1 {
+                assert!(!sorted_trie.contains(&[root_ch, b'p']));
+            }
+            if k < 256 {
+                assert!(!sorted_trie.contains(&[root_ch, b'p', 0xFF]));
+            }
+            assert!(!sorted_trie.contains(&[root_ch, b'p', 0x00, 0x00]));
+        }
+        assert_eq!(
+            collect_iter_words(&sorted_trie),
+            collect_iter_words(&inserted_trie)
+        );
+    }
+
+    #[test]
+    fn test_cspp_build_from_sorted_long_lcp_chaining() {
+        let prefix_lens: &[usize] = &[254, 255, 256, 257, 510, 511, 512, 1024];
+        for &p in prefix_lens {
+            let prefix: Vec<u8> = (0..p).map(|i| ((i * 13 + 7) % 251) as u8).collect();
+            let mut k1 = prefix.clone();
+            k1.push(b'x');
+            let mut k2 = prefix.clone();
+            k2.push(b'y');
+
+            let trie = CsppTrie::build_from_sorted(&[k1.as_slice(), k2.as_slice()]).unwrap();
+            let expected_links = (p - 1) / (MAX_ZPATH + 1);
+            if p == 255 {
+                assert_eq!(expected_links, 0);
+            } else if p == 256 {
+                assert_eq!(expected_links, 1);
+            }
+            // root (1) + link nodes + branch node (1) + two leaf nodes (2)
+            assert_eq!(
+                trie.n_nodes,
+                1 + expected_links + 1 + 2,
+                "p={p} n_nodes mismatch"
+            );
+            assert_eq!(trie.num_words(), 2);
+            assert_eq!(trie.max_word_len, p + 1);
+            assert_eq!(trie.mem_frag_size(), 0);
+
+            // Walk link chain and confirm every link node is non-final, cnt_type=1, zpath_len=MAX_ZPATH.
+            let mut curr = trie.state_move(INITIAL_STATE, prefix[0]);
+            for link_idx in 0..expected_links {
+                let view = trie.node_view(curr);
+                assert!(view.is_well_formed());
+                assert!(!view.is_final());
+                assert_eq!(view.cnt_type(), 1);
+                assert_eq!(view.zpath_len(), MAX_ZPATH);
+                let step_byte = prefix[1 + link_idx * (MAX_ZPATH + 1) + MAX_ZPATH];
+                curr = view.state_move(step_byte);
+                assert_ne!(curr, NIL_STATE);
+            }
+            let branch_view = trie.node_view(curr);
+            assert!(branch_view.is_well_formed());
+            assert_eq!(branch_view.cnt_type(), 2);
+
+            // Positive lookups and negative boundary probes.
+            assert!(trie.contains(&k1));
+            assert!(trie.contains(&k2));
+            assert!(!trie.contains(&prefix));
+            assert!(!trie.contains(&prefix[..p - 1]));
+            assert!(!trie.contains(&prefix[..254]));
+            if p >= 255 {
+                assert!(!trie.contains(&prefix[..255]));
+            }
+            let mut k_miss = prefix.clone();
+            k_miss.push(b'z');
+            assert!(!trie.contains(&k_miss));
+            let mut k_ext = k1.clone();
+            k_ext.push(b'0');
+            assert!(!trie.contains(&k_ext));
+
+            assert_eq!(collect_iter_words(&trie), vec![k1, k2]);
+        }
+
+        // Prefix + extension sharing exact 256-byte prefix (1 link node + final intermediate + leaf).
+        let p256: Vec<u8> = (0..256).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+        let mut p256_ext = p256.clone();
+        p256_ext.push(b'!');
+        let prefix_trie =
+            CsppTrie::build_from_sorted(&[p256.as_slice(), p256_ext.as_slice()]).unwrap();
+        assert_eq!(prefix_trie.n_nodes, 4);
+        assert_eq!(prefix_trie.num_words(), 2);
+        assert_eq!(prefix_trie.mem_frag_size(), 0);
+        assert!(prefix_trie.contains(&p256));
+        assert!(prefix_trie.contains(&p256_ext));
+        assert!(!prefix_trie.contains(&p256[..255]));
+        assert_eq!(collect_iter_words(&prefix_trie), vec![p256, p256_ext]);
+
+        // Single 1024-byte unary key: root (1) + 4 link nodes + 1 leaf = 6 nodes.
+        let unary: Vec<u8> = (0..1024).map(|i| ((i * 29 + 5) % 251) as u8).collect();
+        let unary_trie = CsppTrie::build_from_sorted(&[unary.as_slice()]).unwrap();
+        assert_eq!(unary_trie.n_nodes, 1 + (1023 / (MAX_ZPATH + 1)) + 1);
+        assert_eq!(unary_trie.num_words(), 1);
+        assert_eq!(unary_trie.max_word_len, 1024);
+        assert_eq!(unary_trie.mem_frag_size(), 0);
+        assert!(unary_trie.contains(&unary));
+        assert!(!unary_trie.contains(&unary[..1023]));
+        assert!(!unary_trie.contains(&unary[..255]));
+        assert!(!unary_trie.contains(&unary[..256]));
+        assert_eq!(collect_iter_words(&unary_trie), vec![unary]);
+    }
+
+    #[test]
+    fn test_cspp_build_from_sorted_with_values_pod_types() {
+        let long_key = vec![b'z'; 300];
+
+        // 1. ZST `()`
+        let zst_entries: Vec<(&[u8], ())> = vec![
+            (b"", ()),
+            (b"alpha", ()),
+            (b"alpine", ()),
+            (long_key.as_slice(), ()),
+        ];
+        let mut t_zst = CsppTrie::build_from_sorted_with_values(&zst_entries).unwrap();
+        assert_eq!(t_zst.num_words(), zst_entries.len());
+        assert_eq!(t_zst.mem_frag_size(), 0);
+        for &(k, ()) in &zst_entries {
+            let vp = t_zst.lookup(k).expect("key present");
+            assert_eq!(t_zst.get_value::<()>(vp), ());
+            assert_eq!(t_zst.get_value_by_key::<()>(k), Some(()));
+            assert!(t_zst.set_value_by_key::<()>(k, ()));
+        }
+        assert_eq!(
+            collect_iter_entries::<()>(&t_zst),
+            zst_entries
+                .iter()
+                .map(|&(k, v)| (k.to_vec(), v))
+                .collect::<Vec<_>>()
+        );
+
+        // 2. `u32`
+        let u32_entries: Vec<(&[u8], u32)> = vec![
+            (b"", 0xDEAD_BEEF),
+            (b"a", 1),
+            (b"ab", 2),
+            (b"abc", 3),
+            (long_key.as_slice(), 0x1234_5678),
+        ];
+        let mut t_u32 = CsppTrie::build_from_sorted_with_values(&u32_entries).unwrap();
+        assert_eq!(t_u32.mem_frag_size(), 0);
+        for &(k, v) in &u32_entries {
+            let vp = t_u32.lookup(k).expect("key present");
+            assert_eq!(t_u32.get_value::<u32>(vp), v);
+            assert_eq!(t_u32.get_value_by_key::<u32>(k), Some(v));
+        }
+        assert_eq!(
+            collect_iter_entries::<u32>(&t_u32),
+            u32_entries
+                .iter()
+                .map(|&(k, v)| (k.to_vec(), v))
+                .collect::<Vec<_>>()
+        );
+        let vp_empty = t_u32.lookup(b"").unwrap();
+        assert!(t_u32.set_value_by_key::<u32>(b"", 0xCAFE_BABE));
+        assert_eq!(t_u32.get_value::<u32>(vp_empty), 0xCAFE_BABE);
+        assert!(!t_u32.set_value_by_key::<u32>(b"missing", 0));
+
+        // 3. `u64`
+        let u64_entries: Vec<(&[u8], u64)> = vec![
+            (b"", 100),
+            (b"cat", 0x0102_0304_0506_0708),
+            (b"catalog", 0xFEDC_BA98_7654_3210),
+            (long_key.as_slice(), u64::MAX),
+        ];
+        let mut t_u64 = CsppTrie::build_from_sorted_with_values(&u64_entries).unwrap();
+        assert_eq!(t_u64.mem_frag_size(), 0);
+        for &(k, v) in &u64_entries {
+            let vp = t_u64.lookup(k).expect("key present");
+            assert_eq!(t_u64.get_value::<u64>(vp), v);
+            assert_eq!(t_u64.get_value_by_key::<u64>(k), Some(v));
+        }
+        assert_eq!(
+            collect_iter_entries::<u64>(&t_u64),
+            u64_entries
+                .iter()
+                .map(|&(k, v)| (k.to_vec(), v))
+                .collect::<Vec<_>>()
+        );
+        assert!(t_u64.set_value_by_key::<u64>(long_key.as_slice(), 777));
+        assert_eq!(
+            t_u64.get_value_by_key::<u64>(long_key.as_slice()),
+            Some(777)
+        );
+
+        // 4. `[u8; 16]`
+        let arr_entries: Vec<(&[u8], [u8; 16])> = vec![
+            (b"", [0xAA; 16]),
+            (
+                b"foo",
+                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            ),
+            (b"foobar", [0x55; 16]),
+            (long_key.as_slice(), [0xFF; 16]),
+        ];
+        let mut t_arr = CsppTrie::build_from_sorted_with_values(&arr_entries).unwrap();
+        assert_eq!(t_arr.mem_frag_size(), 0);
+        for &(k, v) in &arr_entries {
+            let vp = t_arr.lookup(k).expect("key present");
+            assert_eq!(t_arr.get_value::<[u8; 16]>(vp), v);
+            assert_eq!(t_arr.get_value_by_key::<[u8; 16]>(k), Some(v));
+        }
+        assert_eq!(
+            collect_iter_entries::<[u8; 16]>(&t_arr),
+            arr_entries
+                .iter()
+                .map(|&(k, v)| (k.to_vec(), v))
+                .collect::<Vec<_>>()
+        );
+        let updated = [0x11; 16];
+        assert!(t_arr.set_value_by_key::<[u8; 16]>(b"foo", updated));
+        assert_eq!(t_arr.get_value_by_key::<[u8; 16]>(b"foo"), Some(updated));
+    }
+
+    #[test]
+    fn test_cspp_build_from_sorted_equivalence_and_zero_frag_vs_insert() {
+        // 1. Short-key multi-distribution fixtures (all keys <= 255 B).
+        let target_count = if cfg!(miri) { 200usize } else { 4_000usize };
+        let mut owned: Vec<Vec<u8>> = Vec::with_capacity(target_count);
+        owned.push(Vec::new()); // empty key
+        // Prefix chain
+        owned.push(b"p".to_vec());
+        owned.push(b"pr".to_vec());
+        owned.push(b"pre".to_vec());
+        owned.push(b"prefix".to_vec());
+        // Near-MAX_ZPATH short key (255 B -> 254 B zpath, 0 link nodes)
+        owned.push(vec![b'q'; 255]);
+        // URL-like structured keys and pseudo-random dense keys.
+        let mut rng = 0xD1B5_4A32_D192_ED03u64;
+        while owned.len() < target_count {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let kind = (rng & 3) as usize;
+            let key = match kind {
+                0 => format!(
+                    "https://example.com/dir{:02}/item{:05}",
+                    rng % 20,
+                    rng % 10000
+                )
+                .into_bytes(),
+                1 => {
+                    let len = 1 + (rng as usize % 24);
+                    let mut buf = Vec::with_capacity(len);
+                    for j in 0..len {
+                        let shift = (j * 5) % 56;
+                        buf.push(((rng >> shift) as u8) % 32);
+                    }
+                    buf
+                }
+                2 => format!(
+                    "ns/{:02}/{:02}/{:04}",
+                    (rng >> 8) % 18,
+                    (rng >> 16) % 8,
+                    rng % 512
+                )
+                .into_bytes(),
+                _ => {
+                    let len = 4 + (rng as usize % 40);
+                    let mut buf = Vec::with_capacity(len);
+                    buf.push(b'k');
+                    for _ in 1..len {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        buf.push(b'a' + (rng as u8 % 26));
+                    }
+                    buf
+                }
+            };
+            assert!(key.len() <= 255);
+            owned.push(key);
+        }
+        owned.sort();
+        owned.dedup();
+        let refs: Vec<&[u8]> = owned.iter().map(|k| k.as_slice()).collect();
+
+        let sorted_trie = CsppTrie::build_from_sorted(&refs).unwrap();
+        let mut inserted_trie = CsppTrie::new(0);
+        for &k in &refs {
+            inserted_trie.insert(k);
+        }
+
+        assert_eq!(sorted_trie.num_words(), inserted_trie.num_words());
+        assert_eq!(sorted_trie.mem_frag_size(), 0);
+        assert_eq!(
+            collect_iter_words(&sorted_trie),
+            collect_iter_words(&inserted_trie)
+        );
+        for &k in &refs {
+            assert!(sorted_trie.contains(k));
+        }
+
+        let sorted_stat = sorted_trie.mem_get_stat();
+        let inserted_stat = inserted_trie.mem_get_stat();
+        assert_eq!(sorted_stat.frag_size, 0);
+        assert!(sorted_stat.used_size <= inserted_stat.used_size);
+        // Exact live-byte equality when all keys are <= 255 B (no >254 link-fork overhead).
+        assert_eq!(
+            sorted_stat.used_size - sorted_stat.frag_size,
+            inserted_stat.used_size - inserted_stat.frag_size
+        );
+
+        // 2. Long-link fork fixture: `[a^256, b"ab"]`.
+        let long_key = vec![b'a'; 256];
+        let keys: [&[u8]; 2] = [long_key.as_slice(), b"ab"];
+        let sorted_long = CsppTrie::build_from_sorted(&keys).unwrap();
+        let mut inserted_long = CsppTrie::new(0);
+        for &k in &keys {
+            inserted_long.insert(k);
+        }
+
+        assert_eq!(sorted_long.num_words(), 2);
+        assert_eq!(sorted_long.mem_frag_size(), 0);
+        assert!(sorted_long.contains(long_key.as_slice()));
+        assert!(sorted_long.contains(b"ab"));
+        assert!(!sorted_long.contains(&long_key[..255]));
+        assert!(!sorted_long.contains(b"a"));
+        assert_eq!(
+            collect_iter_words(&sorted_long),
+            collect_iter_words(&inserted_long)
+        );
+
+        let sorted_long_stat = sorted_long.mem_get_stat();
+        let inserted_long_stat = inserted_long.mem_get_stat();
+        let sorted_live_bytes = sorted_long_stat.used_size - sorted_long_stat.frag_size;
+        let inserted_live_bytes = inserted_long_stat.used_size - inserted_long_stat.frag_size;
+        assert!(
+            sorted_live_bytes <= inserted_live_bytes,
+            "sorted live bytes ({sorted_live_bytes}) must be <= inserted live bytes ({inserted_live_bytes})"
+        );
+        assert!(sorted_live_bytes < inserted_live_bytes);
+    }
+
+    #[test]
+    fn test_cspp_build_from_sorted_dynamic_insert_compatibility() {
+        // (a) Mark root final with b"" on both key-set and valued tries.
+        let mut t_root = CsppTrie::build_from_sorted(&[b"a", b"b"]).unwrap();
+        let (is_new, _) = t_root.insert(b"");
+        assert!(is_new);
+        assert!(t_root.contains(b""));
+        assert!(t_root.contains(b"a"));
+        assert!(t_root.contains(b"b"));
+        assert_eq!(t_root.num_words(), 3);
+
+        let mut t_root_val = CsppTrie::build_from_sorted_with_values::<u64>(&[(b"a", 11)]).unwrap();
+        let vp_a = t_root_val.lookup(b"a").unwrap();
+        let (is_new_empty, vp_empty) = t_root_val.insert(b"");
+        assert!(is_new_empty);
+        t_root_val.set_value::<u64>(vp_empty, 99);
+        assert_eq!(t_root_val.get_value_by_key::<u64>(b""), Some(99));
+        assert_eq!(t_root_val.get_value::<u64>(vp_a), 11);
+
+        // (b) Re-insert existing key returns is_new == false and stable valpos.
+        let mut t_dup = CsppTrie::build_from_sorted_with_values::<u64>(&[
+            (b"alpha".as_slice(), 11),
+            (b"beta", 22),
+        ])
+        .unwrap();
+        let vp_orig = t_dup.lookup(b"alpha").unwrap();
+        let (is_new_dup, vp_again) = t_dup.insert(b"alpha");
+        assert!(!is_new_dup);
+        assert_eq!(vp_orig, vp_again);
+        assert_eq!(t_dup.get_value::<u64>(vp_orig), 11);
+        assert_eq!(t_dup.num_words(), 2);
+
+        // (c) Upgrade cnt_type transitions: 0->1, 1->2, 2->3, 6->7, 7(16)->8(17), 8->8.
+        let mut upgrade_keys: Vec<Vec<u8>> = Vec::new();
+        // 0 -> 1 under root byte 1: single key [1, b'z']
+        upgrade_keys.push(vec![1, b'z']);
+        // 1 -> 2 under root byte 2: [2, b'z'] + [2, b'z', 10]
+        upgrade_keys.push(vec![2, b'z']);
+        upgrade_keys.push(vec![2, b'z', 10]);
+        // 2 -> 3 under root byte 3: 2 children
+        for c in [10u8, 20] {
+            upgrade_keys.push(vec![3, b'z', c]);
+        }
+        // 6 -> 7 under root byte 4: 6 children
+        for c in 0u8..6 {
+            upgrade_keys.push(vec![4, b'z', c * 10]);
+        }
+        // 7 (16) -> 8 (17) -> 8 (18) under root byte 5: 16 children
+        for c in 0u8..16 {
+            upgrade_keys.push(vec![5, b'z', c * 10]);
+        }
+        upgrade_keys.sort();
+        let refs: Vec<&[u8]> = upgrade_keys.iter().map(|k| k.as_slice()).collect();
+        let mut t_up = CsppTrie::build_from_sorted(&refs).unwrap();
+
+        let additions: Vec<Vec<u8>> = vec![
+            vec![1, b'z', 5],   // 0 -> 1
+            vec![2, b'z', 5],   // 1 -> 2 (inserted before existing 10)
+            vec![3, b'z', 15],  // 2 -> 3 (inserted in middle)
+            vec![4, b'z', 25],  // 6 -> 7
+            vec![5, b'z', 200], // 7(16) -> 8(17)
+            vec![5, b'z', 250], // 8(17) -> 8(18)
+        ];
+        for k in &additions {
+            let (inserted, _) = t_up.insert(k);
+            assert!(inserted);
+        }
+        let mut expected_all = upgrade_keys;
+        expected_all.extend(additions);
+        expected_all.sort();
+        assert_eq!(t_up.num_words(), expected_all.len());
+        for k in &expected_all {
+            assert!(t_up.contains(k));
+        }
+        assert_eq!(collect_iter_words(&t_up), expected_all);
+
+        // (d) Trigger split_zpath (key-set and valued).
+        let mut t_split =
+            CsppTrie::build_from_sorted_with_values::<u64>(&[(b"abcdef", 77)]).unwrap();
+        let vp_abcdef = t_split.lookup(b"abcdef").unwrap();
+        let (is_new_abc, vp_abc) = t_split.insert(b"abc");
+        assert!(is_new_abc);
+        t_split.set_value::<u64>(vp_abc, 88);
+        assert_eq!(t_split.get_value::<u64>(vp_abcdef), 77);
+        assert_eq!(t_split.get_value_by_key::<u64>(b"abc"), Some(88));
+        assert_eq!(t_split.get_value_by_key::<u64>(b"abcdef"), Some(77));
+        assert!(!t_split.contains(b"ab"));
+        assert!(!t_split.contains(b"abcd"));
+
+        // (e) Trigger fork inside short zpath and > 254 chained zpath.
+        let mut t_fork_short = CsppTrie::build_from_sorted(&[b"abcdef"]).unwrap();
+        assert!(t_fork_short.insert(b"abxy").0);
+        assert!(t_fork_short.contains(b"abcdef"));
+        assert!(t_fork_short.contains(b"abxy"));
+        assert!(!t_fork_short.contains(b"ab"));
+
+        let long_a = vec![b'a'; 320];
+        let mut fork_early = vec![b'a'; 120];
+        fork_early.extend_from_slice(b"early");
+        let mut fork_late = vec![b'a'; 270];
+        fork_late.extend_from_slice(b"late");
+        let mut t_fork_long = CsppTrie::build_from_sorted(&[long_a.as_slice()]).unwrap();
+        assert!(t_fork_long.insert(&fork_early).0);
+        assert!(t_fork_long.insert(&fork_late).0);
+        assert_eq!(t_fork_long.num_words(), 3);
+        assert!(t_fork_long.contains(&long_a));
+        assert!(t_fork_long.contains(&fork_early));
+        assert!(t_fork_long.contains(&fork_late));
+        assert!(!t_fork_long.contains(&long_a[..255]));
+        assert_eq!(
+            collect_iter_words(&t_fork_long),
+            vec![long_a, fork_late, fork_early]
+        );
+
+        // (f) Valued non-root finalization (MarkFinalState) preserving old valpos values.
+        let mut vtrie =
+            CsppTrie::build_from_sorted_with_values::<u64>(&[(b"abc", 10), (b"abd", 20)]).unwrap();
+        let vp_abc = vtrie.lookup(b"abc").unwrap();
+        let vp_abd = vtrie.lookup(b"abd").unwrap();
+        let (is_new_ab, vp_ab) = vtrie.insert(b"ab");
+        assert!(is_new_ab);
+        vtrie.set_value::<u64>(vp_ab, 30);
+        assert_eq!(vtrie.get_value::<u64>(vp_abc), 10);
+        assert_eq!(vtrie.get_value::<u64>(vp_abd), 20);
+        assert_eq!(vtrie.get_value_by_key::<u64>(b"ab"), Some(30));
+        assert_eq!(vtrie.get_value_by_key::<u64>(b"abc"), Some(10));
+        assert_eq!(vtrie.get_value_by_key::<u64>(b"abd"), Some(20));
+        assert_eq!(vtrie.num_words(), 3);
+        assert_eq!(
+            collect_iter_entries::<u64>(&vtrie),
+            vec![
+                (b"ab".to_vec(), 30),
+                (b"abc".to_vec(), 10),
+                (b"abd".to_vec(), 20),
+            ]
+        );
     }
 }

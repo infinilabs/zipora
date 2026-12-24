@@ -514,7 +514,7 @@ FUZZ_TARGETS = fuzz_zip_offset_load fuzz_simple_zip_build fuzz_mixed_len_build \
 	fuzz_huffman_decode fuzz_rans_decode fuzz_fse_decompress \
 	fuzz_double_array_trie fuzz_uint_vec \
 	fuzz_hybrid_posting_list fuzz_double_array_trie_map fuzz_blob_store_roundtrip \
-	fuzz_huffman4x_decode fuzz_tans_decode
+	fuzz_huffman4x_decode fuzz_tans_decode fuzz_minimal_dawg
 
 # 1 GiB, not the libFuzzer default of 2 GiB and not the 4 GiB this used to
 # pass: a decoder that turns a few bytes of input into a multi-gigabyte

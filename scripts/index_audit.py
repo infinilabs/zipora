@@ -37,6 +37,7 @@ TARGETS = [
     ('blob_store', ['src/blob_store']),
     ('var_int', ['src/io/var_int.rs', 'src/io/var_int_variants.rs']),
     ('succinct_load', ['src/succinct/elias_fano/basic.rs', 'src/succinct/elias_fano/optimal.rs', 'src/succinct/elias_fano/partitioned.rs']),
+    ('fsa_load', ['src/fsa/minimal_dawg.rs']),
 ]
 
 def load_baseline():
@@ -47,6 +48,7 @@ def load_baseline():
         'blob_store': 50,
         'var_int': 20,
         'succinct_load': 6,
+        'fsa_load': 0,
         'max_total': 303,
         'max_in_bounds': 0,
     }

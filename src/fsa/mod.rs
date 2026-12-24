@@ -20,6 +20,7 @@
 pub mod cspp_trie;
 pub mod cspp_trie_concurrent;
 pub mod double_array;
+pub mod minimal_dawg;
 pub mod strategy_traits;
 pub mod zipora_trie;
 
@@ -81,4 +82,7 @@ pub use version_sync::{
 pub use double_array::{
     DoubleArrayTrie, DoubleArrayTrieCursor, DoubleArrayTrieMap, DoubleArrayTrieMapCursor,
     MapRangeIter, MapValue, RangeIter,
+};
+pub use minimal_dawg::{
+    MINIMAL_DAWG_MAGIC, MINIMAL_DAWG_VERSION, MinimalDawg, MinimalDawgBuilder, MinimalDawgIter,
 };
