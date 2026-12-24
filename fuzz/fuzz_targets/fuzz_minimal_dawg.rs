@@ -67,14 +67,12 @@ fuzz_target!(|data: &[u8]| {
         .map(|k| &k[..k.len().min(64)])
         .collect();
     keys.sort();
-    if let Ok(dawg) = MinimalDawg::build_from_sorted(&keys) {
-        assert!(matches!(
-            MinimalDawg::from_bytes(dawg.as_bytes()),
-            Ok(ref parsed) if parsed == &dawg
-        ));
-        keys.dedup();
-        let expected: Vec<Vec<u8>> = keys.iter().map(|k| k.to_vec()).collect();
-        assert_eq!(dawg.len(), expected.len());
-        assert_eq!(dawg.iter().collect::<Vec<_>>(), expected);
-    }
+    let dawg = MinimalDawg::build_from_sorted(&keys).expect("valid sorted bounded keys must build");
+    let parsed =
+        MinimalDawg::from_bytes(dawg.as_bytes()).expect("built MinimalDawg must round-trip");
+    assert_eq!(parsed, dawg);
+    keys.dedup();
+    let expected: Vec<Vec<u8>> = keys.iter().map(|k| k.to_vec()).collect();
+    assert_eq!(dawg.len(), expected.len());
+    assert_eq!(dawg.iter().collect::<Vec<_>>(), expected);
 });

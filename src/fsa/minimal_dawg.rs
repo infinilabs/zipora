@@ -48,7 +48,13 @@ pub const MINIMAL_DAWG_VERSION: u8 = 1;
 const HEADER_LEN: usize = 20;
 
 /// Sentinel value representing an empty slot in the 4-way set-associative state registry.
-const EMPTY_SLOT: u32 = u32::MAX;
+///
+/// Its low 32 bits are `u32::MAX`, which can never equal any valid state address because the
+/// payload is capped at `u32::MAX` bytes (every valid state address is `<= u32::MAX - 1`).
+const EMPTY_ENTRY: u64 = u64::MAX;
+
+/// Mask selecting the upper 32-bit hash tag packed into each `u64` registry entry.
+const HASH_TAG_MASK: u64 = !0xFFFF_FFFFu64;
 
 /// Default registry bit-width (`1 << 16 = 65,536` slots = `16,384` disjoint 4-way sets).
 const DEFAULT_REG_BITS: u32 = 16;
@@ -1080,8 +1086,18 @@ struct BuilderNode {
 /// Online builder for [`MinimalDawg`] consuming keys in non-decreasing lexicographical order.
 ///
 /// Suffix states are deduplicated through a bounded 4-way set-associative MRU registry (default
-/// `reg_bits = 16`, i.e. 65,536 slots across 16,384 sets). The output is **minimal when the
-/// registry holds every state, otherwise near-minimal**.
+/// `reg_bits = 16`, i.e. 65,536 slots across 16,384 sets). Each packed `u64` slot stores a 32-bit
+/// hash-tag prefilter alongside a 32-bit state address, using **512 KiB** of builder RAM at the
+/// default `reg_bits = 16` (**128 MiB** at `reg_bits = 24`), separate from the serialized `ZMDW`
+/// image size. The output is **minimal when the registry holds every state, otherwise
+/// near-minimal**.
+///
+/// # Error Semantics
+///
+/// - Duplicate keys (`Ok(false)`) and out-of-order keys (`Err`) are non-mutating and recoverable.
+/// - A mutating freeze or payload-capacity failure during [`insert`](Self::insert) poisons the
+///   builder so all subsequent [`insert`](Self::insert) and [`finish`](Self::finish) calls return
+///   `Err` rather than emitting an invalid image.
 ///
 /// # Examples
 ///
@@ -1109,7 +1125,9 @@ pub struct MinimalDawgBuilder {
     prev_key: Vec<u8>,
     num_keys: u64,
     num_states: usize,
-    registry: Vec<u32>,
+    max_payload_bytes: usize,
+    poisoned: bool,
+    registry: Vec<u64>,
     set_mask: u64,
     stats: BuilderStats,
 }
@@ -1121,10 +1139,13 @@ impl Default for MinimalDawgBuilder {
 }
 
 impl MinimalDawgBuilder {
-    /// Creates a new builder with the default registry size (`reg_bits = 16`, 65,536 slots).
+    /// Creates a new builder with the default registry size (`reg_bits = 16`, 65,536 slots,
+    /// `512 KiB` builder registry RAM, separate from serialized `ZMDW` size).
     pub fn new() -> Self {
         let num_slots = 1usize << DEFAULT_REG_BITS;
         let set_mask = (1u64 << (DEFAULT_REG_BITS - 2)) - 1;
+        let mut registry = Vec::with_capacity(num_slots);
+        registry.resize(num_slots, EMPTY_ENTRY);
         Self {
             arena: Vec::new(),
             root: BuilderNode::default(),
@@ -1134,13 +1155,17 @@ impl MinimalDawgBuilder {
             prev_key: Vec::new(),
             num_keys: 0,
             num_states: 0,
-            registry: vec![EMPTY_SLOT; num_slots],
+            max_payload_bytes: u32::MAX as usize,
+            poisoned: false,
+            registry,
             set_mask,
             stats: BuilderStats::new(),
         }
     }
 
-    /// Creates a new builder with a `1 << reg_bits`-slot 4-way set-associative registry.
+    /// Creates a new builder with a `1 << reg_bits`-slot 4-way set-associative registry (`8` bytes
+    /// per slot: `512 KiB` default at `reg_bits = 16`, `128 MiB` at `reg_bits = 24`, separate from
+    /// serialized `ZMDW` size).
     ///
     /// Valid `reg_bits` values are `10..=24`. Values outside this range return
     /// [`ZiporaError::InvalidData`].
@@ -1155,8 +1180,8 @@ impl MinimalDawgBuilder {
         let mut registry = Vec::new();
         registry
             .try_reserve_exact(num_slots)
-            .map_err(|_| ZiporaError::out_of_memory(num_slots.saturating_mul(4)))?;
-        registry.resize(num_slots, EMPTY_SLOT);
+            .map_err(|_| ZiporaError::out_of_memory(num_slots.saturating_mul(8)))?;
+        registry.resize(num_slots, EMPTY_ENTRY);
         Ok(Self {
             arena: Vec::new(),
             root: BuilderNode::default(),
@@ -1166,6 +1191,8 @@ impl MinimalDawgBuilder {
             prev_key: Vec::new(),
             num_keys: 0,
             num_states: 0,
+            max_payload_bytes: u32::MAX as usize,
+            poisoned: false,
             registry,
             set_mask,
             stats: BuilderStats::new(),
@@ -1175,11 +1202,20 @@ impl MinimalDawgBuilder {
     /// Inserts a key in non-decreasing lexicographical order.
     ///
     /// - Returns `Ok(true)` if `key` is strictly greater than the previous key (or is the first).
-    /// - Returns `Ok(false)` without mutating state if `key` equals the previous key.
+    /// - Returns `Ok(false)` without mutating state if `key` equals the previous key (recoverable).
     /// - Returns `Err(ZiporaError::InvalidData)` without mutating state if `key` is less than the
-    ///   previous key.
+    ///   previous key or if the key count would overflow `u64::MAX` (recoverable).
+    /// - If freezing suffix states fails (e.g., payload capacity exceeded), the builder is
+    ///   permanently poisoned and all subsequent [`insert`](Self::insert) and
+    ///   [`finish`](Self::finish) calls return `Err` rather than emitting an invalid image.
     pub fn insert(&mut self, key: &[u8]) -> Result<bool> {
-        let lcp = if self.has_prev {
+        if self.poisoned {
+            return Err(ZiporaError::invalid_data(
+                "MinimalDawgBuilder is poisoned after a prior freeze error",
+            ));
+        }
+
+        let (lcp, next_num_keys) = if self.has_prev {
             match key.cmp(&self.prev_key) {
                 Ordering::Less => {
                     return Err(ZiporaError::invalid_data(
@@ -1188,16 +1224,23 @@ impl MinimalDawgBuilder {
                 }
                 Ordering::Equal => return Ok(false),
                 Ordering::Greater => {
+                    let next_num_keys = self.num_keys.checked_add(1).ok_or_else(|| {
+                        ZiporaError::invalid_data("MinimalDawgBuilder key count overflow")
+                    })?;
                     let prefix = common_prefix_len(&self.prev_key, key);
                     self.freeze_down_to(prefix)?;
-                    prefix
+                    (prefix, next_num_keys)
                 }
             }
         } else {
+            let next_num_keys = self.num_keys.checked_add(1).ok_or_else(|| {
+                ZiporaError::invalid_data("MinimalDawgBuilder key count overflow")
+            })?;
+            self.ensure_payload_cap(1)?;
             self.arena.push(0x00);
             self.num_states = 1;
             self.has_prev = true;
-            0
+            (0, next_num_keys)
         };
 
         if let Some(tail) = key.get(lcp..) {
@@ -1221,17 +1264,20 @@ impl MinimalDawgBuilder {
 
         self.prev_key.clear();
         self.prev_key.extend_from_slice(key);
-        self.num_keys = self
-            .num_keys
-            .checked_add(1)
-            .ok_or_else(|| ZiporaError::invalid_data("MinimalDawgBuilder key count overflow"))?;
+        self.num_keys = next_num_keys;
         Ok(true)
     }
 
     fn freeze_down_to(&mut self, target_depth: usize) -> Result<()> {
         while self.frontier.len() > target_depth {
             if let Some((edge_ch, mut child)) = self.frontier.pop() {
-                let child_addr = self.compile_node(&child)?;
+                let child_addr = match self.compile_node(&child) {
+                    Ok(addr) => addr,
+                    Err(e) => {
+                        self.poisoned = true;
+                        return Err(e);
+                    }
+                };
                 if let Some((_, parent)) = self.frontier.last_mut() {
                     parent.transitions.push((edge_ch, child_addr));
                 } else {
@@ -1248,17 +1294,31 @@ impl MinimalDawgBuilder {
         if node.transitions.is_empty() {
             return Ok(0);
         }
-
         let hash = hash_node(node.is_final, &node.transitions);
+        self.compile_node_with_hash(node, hash)
+    }
+
+    fn compile_node_with_hash(&mut self, node: &BuilderNode, hash: u64) -> Result<u32> {
+        if node.transitions.is_empty() {
+            return Ok(0);
+        }
+
+        let hash_hi = hash & HASH_TAG_MASK;
         let base = ((hash & self.set_mask) as usize) << 2;
 
-        // Probe the 4-way set using semantic equality (resolving relative deltas).
+        // Probe the 4-way set: filter by upper 32-bit hash tag first, then verify exact semantic
+        // equality (resolving relative deltas) on tag match. Every occupied mismatch is counted.
         let mut hit_way: Option<(usize, u32)> = None;
         if let Some(set) = self.registry.get(base..base + 4) {
-            for (way, &slot) in set.iter().enumerate() {
-                if slot == EMPTY_SLOT {
+            for (way, &entry) in set.iter().enumerate() {
+                if entry == EMPTY_ENTRY {
                     continue;
                 }
+                if (entry & HASH_TAG_MASK) != hash_hi {
+                    self.stats.record_collision();
+                    continue;
+                }
+                let slot = entry as u32;
                 if state_matches_node(&self.arena, slot, node.is_final, &node.transitions) {
                     hit_way = Some((way, slot));
                     break;
@@ -1375,15 +1435,16 @@ impl MinimalDawgBuilder {
         }
 
         let new_addr = (self.arena.len() - 1) as u32;
+        let packed = hash_hi | u64::from(new_addr);
         self.num_states += 1;
 
         if let Some(set) = self.registry.get_mut(base..base + 4) {
-            if set.get(3).copied().is_some_and(|s| s != EMPTY_SLOT) {
+            if set.get(3).copied().is_some_and(|e| e != EMPTY_ENTRY) {
                 self.stats.record_eviction();
             }
             set.rotate_right(1);
             if let Some(first) = set.first_mut() {
-                *first = new_addr;
+                *first = packed;
             }
         }
         Ok(new_addr)
@@ -1395,23 +1456,32 @@ impl MinimalDawgBuilder {
             .arena
             .len()
             .checked_add(state_len)
-            .is_some_and(|end| end <= u32::MAX as usize)
+            .is_some_and(|end| end <= self.max_payload_bytes)
         {
             Ok(())
         } else {
             Err(ZiporaError::invalid_data(
-                "MinimalDawg payload exceeds u32::MAX bytes",
+                "MinimalDawg payload exceeds maximum payload capacity",
             ))
         }
     }
 
     /// Finalizes all remaining frontier states and the root into an immutable [`MinimalDawg`].
+    ///
+    /// Returns `Err` if the builder was previously poisoned by a mutating freeze/capacity failure
+    /// during [`insert`](Self::insert) or if finalizing the remaining frontier exceeds capacity.
     pub fn finish(self) -> Result<MinimalDawg> {
         let (dawg, _) = self.finish_inner()?;
         Ok(dawg)
     }
 
     fn finish_inner(mut self) -> Result<(MinimalDawg, BuilderStats)> {
+        if self.poisoned {
+            return Err(ZiporaError::invalid_data(
+                "MinimalDawgBuilder is poisoned after a prior freeze error",
+            ));
+        }
+
         if !self.has_prev {
             let mut data = Vec::with_capacity(HEADER_LEN);
             data.extend_from_slice(&MINIMAL_DAWG_MAGIC);
@@ -1437,9 +1507,9 @@ impl MinimalDawgBuilder {
 
         let num_keys = usize::try_from(self.num_keys)
             .map_err(|_| ZiporaError::invalid_data("MinimalDawg num_keys exceeds usize"))?;
-        if self.arena.len() > u32::MAX as usize {
+        if self.arena.len() > self.max_payload_bytes {
             return Err(ZiporaError::invalid_data(
-                "MinimalDawg payload exceeds u32::MAX bytes",
+                "MinimalDawg payload exceeds maximum payload capacity",
             ));
         }
 
@@ -1471,6 +1541,17 @@ impl MinimalDawgBuilder {
 
 #[cfg(test)]
 impl MinimalDawgBuilder {
+    pub(crate) fn with_max_payload_bytes(reg_bits: u32, max_payload_bytes: usize) -> Result<Self> {
+        if max_payload_bytes > u32::MAX as usize {
+            return Err(ZiporaError::invalid_data(
+                "MinimalDawgBuilder max_payload_bytes exceeds u32::MAX",
+            ));
+        }
+        let mut builder = Self::with_registry_bits(reg_bits)?;
+        builder.max_payload_bytes = max_payload_bytes;
+        Ok(builder)
+    }
+
     pub(crate) fn finish_with_stats(self) -> Result<(MinimalDawg, BuilderStats)> {
         self.finish_inner()
     }
@@ -1879,6 +1960,166 @@ mod tests {
             MinimalDawg::from_bytes(dawg.as_bytes()),
             Ok(ref parsed) if parsed == &dawg
         ));
+        // Exact byte-for-byte parity with the pre-prefilter 4434e90 untagged 4-way registry
+        let mut fnv128: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+        for &byte in dawg.as_bytes() {
+            fnv128 ^= u128::from(byte);
+            fnv128 = fnv128.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+        }
+        assert_eq!(dawg.as_bytes().len(), 105_744);
+        assert_eq!(dawg.num_states(), 79_934);
+        assert_eq!(stats.evictions, 78_909);
+        assert_eq!(stats.set_collisions, 322_020);
+        assert_eq!(fnv128, 0x25ab_9426_1ef9_3b56_dc96_bfd1_f601_fc09u128);
+        Ok(())
+    }
+
+    #[test]
+    fn test_minimal_dawg_builder_freeze_failure_is_terminal_and_key_count_prechecked() -> Result<()>
+    {
+        // 1. Mutating freeze failure under a 2-byte payload bound poisons the builder.
+        let mut b = MinimalDawgBuilder::with_max_payload_bytes(10, 2)?;
+        assert!(b.insert(b"aaa")?);
+        assert!(b.insert(b"b").is_err());
+        assert!(b.poisoned);
+        assert!(b.insert(b"c").is_err());
+        assert!(b.finish().is_err());
+
+        // 2. Zero-byte payload bound rejects first insert without mutating arena/has_prev.
+        let mut zero_cap = MinimalDawgBuilder::with_max_payload_bytes(10, 0)?;
+        assert!(zero_cap.insert(b"a").is_err());
+        assert!(!zero_cap.poisoned);
+        assert!(!zero_cap.has_prev);
+        assert!(zero_cap.arena.is_empty());
+        let empty = zero_cap.finish()?;
+        assert!(empty.is_empty());
+        assert!(matches!(
+            MinimalDawg::from_bytes(empty.as_bytes()),
+            Ok(ref parsed) if parsed == &empty
+        ));
+
+        // 3. Out-of-order and duplicate inputs are non-mutating and recoverable.
+        let mut rec = MinimalDawgBuilder::new();
+        assert!(rec.insert(b"b")?);
+        assert!(rec.insert(b"a").is_err());
+        assert!(!rec.poisoned);
+        assert!(!rec.insert(b"b")?);
+        assert!(rec.insert(b"c")?);
+        let dawg = rec.finish()?;
+        assert_eq!(dawg.len(), 2);
+        assert_eq!(
+            dawg.iter().collect::<Vec<_>>(),
+            vec![b"b".to_vec(), b"c".to_vec()]
+        );
+        assert!(matches!(
+            MinimalDawg::from_bytes(dawg.as_bytes()),
+            Ok(ref parsed) if parsed == &dawg
+        ));
+
+        // 4. Key-count overflow is checked before any mutation (both subsequent and first insert).
+        let mut ovf = MinimalDawgBuilder::new();
+        assert!(ovf.insert(b"a")?);
+        ovf.num_keys = u64::MAX;
+        assert!(ovf.insert(b"b").is_err());
+        assert_eq!(ovf.prev_key, b"a");
+        assert!(!ovf.poisoned);
+
+        let mut ovf_first = MinimalDawgBuilder::new();
+        ovf_first.num_keys = u64::MAX;
+        assert!(ovf_first.insert(b"a").is_err());
+        assert!(!ovf_first.has_prev);
+        assert!(ovf_first.arena.is_empty());
+        assert!(!ovf_first.poisoned);
+        Ok(())
+    }
+
+    #[test]
+    fn test_minimal_dawg_registry_tag_collision_hit_and_mru_eviction() -> Result<()> {
+        // Part 1: Deterministic same-tag unequal-state rejection + true semantic hit.
+        let mut b = MinimalDawgBuilder::with_registry_bits(10)?;
+        b.arena.push(0x00);
+        b.num_states = 1;
+
+        let node_a = BuilderNode {
+            is_final: false,
+            transitions: vec![(b'a', 0)],
+        };
+        let node_b = BuilderNode {
+            is_final: false,
+            transitions: vec![(b'b', 0)],
+        };
+        let forced_hash = 0xDEAD_BEEF_0000_0005u64;
+        let forced_tag = forced_hash & HASH_TAG_MASK;
+        let set_base = ((forced_hash & b.set_mask) as usize) << 2;
+
+        let addr_a = b.compile_node_with_hash(&node_a, forced_hash)?;
+        assert_eq!(b.num_states, 2);
+        assert_eq!(b.stats.set_collisions, 0);
+        assert_eq!(b.stats.evictions, 0);
+
+        // Compile unequal state B with the exact same hash (same set AND same 32-bit hash_hi).
+        let addr_b = b.compile_node_with_hash(&node_b, forced_hash)?;
+        assert_ne!(addr_b, addr_a);
+        assert_eq!(b.num_states, 3);
+        assert_eq!(b.stats.set_collisions, 1);
+        assert_eq!(b.stats.evictions, 0);
+        assert_eq!(
+            b.registry[set_base..set_base + 4],
+            [
+                forced_tag | u64::from(addr_b),
+                forced_tag | u64::from(addr_a),
+                EMPTY_ENTRY,
+                EMPTY_ENTRY,
+            ]
+        );
+
+        // Recompile equal state A with the same hash: probes B (collision +1), hits A at way 1,
+        // rotates packed A entry back to way 0 without emitting a new state.
+        let addr_a2 = b.compile_node_with_hash(&node_a, forced_hash)?;
+        assert_eq!(addr_a2, addr_a);
+        assert_eq!(b.num_states, 3);
+        assert_eq!(b.stats.set_collisions, 2);
+        assert_eq!(b.stats.evictions, 0);
+        assert_eq!(
+            b.registry[set_base..set_base + 4],
+            [
+                forced_tag | u64::from(addr_a),
+                forced_tag | u64::from(addr_b),
+                EMPTY_ENTRY,
+                EMPTY_ENTRY,
+            ]
+        );
+
+        // Part 2: Exact same-set A, B, C, D, A, E MRU sequence from empty.
+        let mut mru = MinimalDawgBuilder::with_registry_bits(10)?;
+        mru.arena.push(0x00);
+        mru.num_states = 1;
+
+        let nodes: [BuilderNode; 5] = (*b"abcde").map(|ch| BuilderNode {
+            is_final: false,
+            transitions: vec![(ch, 0)],
+        });
+        let hashes: [u64; 5] = [1u64 << 32, 2u64 << 32, 3u64 << 32, 4u64 << 32, 5u64 << 32];
+
+        let addr0 = mru.compile_node_with_hash(&nodes[0], hashes[0])?; // [A, -, -, -] (0)
+        let _addr1 = mru.compile_node_with_hash(&nodes[1], hashes[1])?; // [B, A, -, -] (+1 = 1)
+        let addr2 = mru.compile_node_with_hash(&nodes[2], hashes[2])?; // [C, B, A, -] (+2 = 3)
+        let addr3 = mru.compile_node_with_hash(&nodes[3], hashes[3])?; // [D, C, B, A] (+3 = 6)
+        let addr0_reuse = mru.compile_node_with_hash(&nodes[0], hashes[0])?; // [A, D, C, B] (+3 = 9)
+        assert_eq!(addr0_reuse, addr0);
+        let addr4 = mru.compile_node_with_hash(&nodes[4], hashes[4])?; // [E, A, D, C] (+4 = 13, evict B)
+
+        assert_eq!(mru.stats.set_collisions, 13);
+        assert_eq!(mru.stats.evictions, 1);
+        assert_eq!(
+            mru.registry[0..4],
+            [
+                (hashes[4] & HASH_TAG_MASK) | u64::from(addr4),
+                (hashes[0] & HASH_TAG_MASK) | u64::from(addr0),
+                (hashes[3] & HASH_TAG_MASK) | u64::from(addr3),
+                (hashes[2] & HASH_TAG_MASK) | u64::from(addr2),
+            ]
+        );
         Ok(())
     }
 
@@ -2150,6 +2391,49 @@ mod tests {
             }
             assert_eq!(parsed.iter().collect::<Vec<_>>(), expected_keys);
         }
+
+        // Nonuniform path counts across the word 0/1 boundary (offsets 63, 64, 65) so skipping
+        // prior-word `block_rank` cannot accidentally total the advertised key count:
+        // offset 0 = 0x00 (1), offsets 62..=63 = [b'x', 0xCB] (2), offset 64 = 'y'->63 (2),
+        // offset 65 = 'z'->64 (2), root transitions '0'->0, '1'->63, '2'->64, '3'->65 => 7 keys.
+        for &total_len in &[128usize, 129] {
+            let start = total_len - 10;
+            let mut payload = Vec::with_capacity(total_len);
+            payload.push(0x00); // addr 0: accepts "" (count 1)
+            payload.extend(std::iter::repeat_n(0x80, 61)); // addrs 1..=61 (count 1 each)
+            payload.push(b'x'); // addr 62 (interior)
+            payload.push(0xCB); // addr 63: is_final=true, 'x'->0 (count 2)
+            payload.push(b'y' - 0x1F); // addr 64: 'y'->63 (count 2)
+            payload.push(b'z' - 0x1F); // addr 65: 'z'->64 (count 2)
+            payload.extend(std::iter::repeat_n(0x80, start - 66)); // addrs 66..start
+            for &t in &[0usize, 63, 64, 65] {
+                payload.push((start - t) as u8);
+            }
+            payload.extend_from_slice(b"0123");
+            payload.push(2); // n_minus_2 = 4 - 2
+            payload.push(0xD0); // shared=0, w=1, is_final=false
+            assert_eq!(payload.len(), total_len);
+
+            let raw = make_raw_image(7, (total_len - 1) as u32, &payload);
+            let parsed = MinimalDawg::from_bytes(&raw)?;
+            assert_eq!(parsed.len(), 7);
+            let expected_keys = vec![
+                b"0".to_vec(),
+                b"1".to_vec(),
+                b"1x".to_vec(),
+                b"2y".to_vec(),
+                b"2yx".to_vec(),
+                b"3zy".to_vec(),
+                b"3zyx".to_vec(),
+            ];
+            for k in &expected_keys {
+                assert!(parsed.contains(k));
+            }
+            assert!(!parsed.contains(b"2"));
+            assert!(!parsed.contains(b"3"));
+            assert!(!parsed.contains(b"3z"));
+            assert_eq!(parsed.iter().collect::<Vec<_>>(), expected_keys);
+        }
         Ok(())
     }
 
@@ -2272,13 +2556,22 @@ mod tests {
                 .is_err()
         );
 
-        // 21. Mid-state transition target (not in valid_ends) — both L <= 64 and L > 64 paths
+        // 21. Mid-state transition target (not in valid_ends) — both L <= 64 and L > 64 paths.
+        // Advertise num_keys = 2 (matching state 1's count at addr 2) so removing the `valid_ends`
+        // guard would falsely accept; pair each with a positive twin targeting valid state end 2.
         // State 0 @ 0: 0x00
-        // State 1 @ 1..=2: [b'a', 0xCB] (addr 2; byte 1 is interior, NOT a valid state end)
+        // State 1 @ 1..=2: [b'a', 0xCB] (addr 2, count 2; byte 1 is interior, NOT a state end)
         // State 2 @ 3..=5: OneTransGeneral w=1, delta=2 -> target = 3 - 2 = 1 (interior!)
         assert!(
-            MinimalDawg::from_bytes(&make_raw_image(1, 5, &[0x00, b'a', 0xCB, 2, b'b', 0xC2]))
+            MinimalDawg::from_bytes(&make_raw_image(2, 5, &[0x00, b'a', 0xCB, 2, b'b', 0xC2]))
                 .is_err()
+        );
+        let mid_small_ok =
+            MinimalDawg::from_bytes(&make_raw_image(2, 5, &[0x00, b'a', 0xCB, 1, b'b', 0xC2]))?;
+        assert_eq!(mid_small_ok.len(), 2);
+        assert_eq!(
+            mid_small_ok.iter().collect::<Vec<_>>(),
+            vec![b"b".to_vec(), b"ba".to_vec()]
         );
         // Same for L > 64 path (multi-word valid_ends + block_rank)
         let mut mid_large = vec![0x00, b'a', 0xCB]; // addr 2; byte 1 is interior
@@ -2288,8 +2581,22 @@ mod tests {
         mid_large.push(b'z');
         mid_large.push(0xC2);
         assert!(
-            MinimalDawg::from_bytes(&make_raw_image(1, (mid_large.len() - 1) as u32, &mid_large))
+            MinimalDawg::from_bytes(&make_raw_image(2, (mid_large.len() - 1) as u32, &mid_large))
                 .is_err()
+        );
+        let mut mid_large_ok_payload = vec![0x00, b'a', 0xCB];
+        mid_large_ok_payload.extend(std::iter::repeat_n(0x80, 70));
+        // Positive twin: delta=71 -> target = 73 - 71 = 2 (valid state end 2)
+        mid_large_ok_payload.extend_from_slice(&[71, b'z', 0xC2]);
+        let mid_large_ok = MinimalDawg::from_bytes(&make_raw_image(
+            2,
+            (mid_large_ok_payload.len() - 1) as u32,
+            &mid_large_ok_payload,
+        ))?;
+        assert_eq!(mid_large_ok.len(), 2);
+        assert_eq!(
+            mid_large_ok.iter().collect::<Vec<_>>(),
+            vec![b"z".to_vec(), b"za".to_vec()]
         );
 
         // 22. header.num_keys mismatch (+1 and -1)

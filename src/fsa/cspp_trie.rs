@@ -4015,20 +4015,21 @@ mod tests {
 
     #[test]
     fn test_cspp_build_from_sorted_equivalence_and_zero_frag_vs_insert() {
-        // 1. Short-key multi-distribution fixtures (all keys <= 255 B).
+        // 1. Short-key multi-distribution fixtures (all keys <= 255 B), filled to exact
+        // distinct key count `target_count`.
         let target_count = if cfg!(miri) { 200usize } else { 4_000usize };
-        let mut owned: Vec<Vec<u8>> = Vec::with_capacity(target_count);
-        owned.push(Vec::new()); // empty key
+        let mut distinct: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
+        distinct.insert(Vec::new()); // empty key
         // Prefix chain
-        owned.push(b"p".to_vec());
-        owned.push(b"pr".to_vec());
-        owned.push(b"pre".to_vec());
-        owned.push(b"prefix".to_vec());
+        distinct.insert(b"p".to_vec());
+        distinct.insert(b"pr".to_vec());
+        distinct.insert(b"pre".to_vec());
+        distinct.insert(b"prefix".to_vec());
         // Near-MAX_ZPATH short key (255 B -> 254 B zpath, 0 link nodes)
-        owned.push(vec![b'q'; 255]);
+        distinct.insert(vec![b'q'; 255]);
         // URL-like structured keys and pseudo-random dense keys.
         let mut rng = 0xD1B5_4A32_D192_ED03u64;
-        while owned.len() < target_count {
+        while distinct.len() < target_count {
             rng ^= rng << 13;
             rng ^= rng >> 7;
             rng ^= rng << 17;
@@ -4070,10 +4071,10 @@ mod tests {
                 }
             };
             assert!(key.len() <= 255);
-            owned.push(key);
+            distinct.insert(key);
         }
-        owned.sort();
-        owned.dedup();
+        let owned: Vec<Vec<u8>> = distinct.into_iter().collect();
+        assert_eq!(owned.len(), target_count);
         let refs: Vec<&[u8]> = owned.iter().map(|k| k.as_slice()).collect();
 
         let sorted_trie = CsppTrie::build_from_sorted(&refs).unwrap();
@@ -4082,6 +4083,7 @@ mod tests {
             inserted_trie.insert(k);
         }
 
+        assert_eq!(sorted_trie.num_words(), target_count);
         assert_eq!(sorted_trie.num_words(), inserted_trie.num_words());
         assert_eq!(sorted_trie.mem_frag_size(), 0);
         assert_eq!(
@@ -4112,11 +4114,25 @@ mod tests {
         }
 
         assert_eq!(sorted_long.num_words(), 2);
+        assert_eq!(inserted_long.num_words(), 2);
         assert_eq!(sorted_long.mem_frag_size(), 0);
-        assert!(sorted_long.contains(long_key.as_slice()));
-        assert!(sorted_long.contains(b"ab"));
-        assert!(!sorted_long.contains(&long_key[..255]));
-        assert!(!sorted_long.contains(b"a"));
+        for hit in [long_key.as_slice(), b"ab".as_slice()] {
+            assert!(sorted_long.lookup(hit).is_some());
+            assert!(inserted_long.lookup(hit).is_some());
+            assert!(sorted_long.contains(hit));
+            assert!(inserted_long.contains(hit));
+        }
+        for miss in [
+            &long_key[..255],
+            b"a".as_slice(),
+            b"".as_slice(),
+            b"ac".as_slice(),
+        ] {
+            assert!(sorted_long.lookup(miss).is_none());
+            assert!(inserted_long.lookup(miss).is_none());
+            assert!(!sorted_long.contains(miss));
+            assert!(!inserted_long.contains(miss));
+        }
         assert_eq!(
             collect_iter_words(&sorted_long),
             collect_iter_words(&inserted_long)
