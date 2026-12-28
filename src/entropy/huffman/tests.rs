@@ -1026,7 +1026,7 @@ mod tests {
         let mut owned_codes: Vec<(u8, Vec<bool>)> = Vec::with_capacity(201);
         let mut next_filler = 0u8;
         let mut alloc_filler = || -> u8 {
-            while matches!(next_filler, b'a' | b'b' | b'c' | b'd') {
+            while matches!(next_filler, b'a'..=b'd') {
                 next_filler += 1;
             }
             let sym = next_filler;
